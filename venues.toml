@@ -1,0 +1,45 @@
+[[venue]]
+name = "Café Kairo"
+url = "https://www.cafe-kairo.ch/programm"
+
+[venue.selectors]
+event = "article.content_block[id^='kultur_']"
+title = "div.text h2"
+description = "div.text p.uppercase + p"
+image_url = "a.img_link::attr(href)"
+event_link = "div.text > p:last-child > a"
+date = "span.concerts_date time"
+time = { css = "div.image > p:first-child", regex = '\d{4}\s*(.+)$' }
+genre = { css = "div.text h2 + p", regex = '\s[–-]\s(.+)$' }
+
+
+# No selectors: everything is detected automatically
+[[venue]]
+name = "schuur"
+url = "https://www.schuur.ch/programm"
+
+[[venue]]
+name = "cave12"
+url = "https://www.cave12.org/"
+
+[[venue]]
+name = "kiff"
+url = "https://www.kiff.ch/programm?type=konzert"
+[venue.detail]
+description = "section.EventPage__MainContent div.block-type-text p"
+genre = "section.EventPage__Tags button[data-filter-url*='f_genre'] .capsule"
+time = "section.EventPage__InfoBox dl"
+
+[[venue]]
+name = "dynamo"
+url = "https://www.dynamo.ch/events-kurse?type=event&categories=20"
+javascript = true
+[venue.selectors]
+event = "a[href*='/veranstaltung/']"
+title = "h3"
+[venue.detail]
+description = "section#beschreibung div.prose p"
+
+[[venue]]
+name = "bogenf"
+url = "https://www.bogenf.ch/konzerte"

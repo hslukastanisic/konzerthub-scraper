@@ -1,0 +1,1149 @@
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import logging
+import os
+import re
+import sys
+import time
+import tomllib
+from collections import Counter
+from contextlib import ExitStack
+from dataclasses import dataclass
+from datetime import date, timedelta
+from difflib import SequenceMatcher
+from pathlib import Path
+from typing import Any, Iterator
+from urllib.parse import parse_qs, urljoin, urlparse
+
+from scrapling.fetchers import FetcherSession, StealthySession
+from scrapling.parser import Selector
+
+
+# ============================================================================
+# Settings
+# ============================================================================
+
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_FILE = BASE_DIR / "venues.toml"  # the venues to scrape
+OUTPUT_FILE = BASE_DIR / "events.json"
+STORAGE_FILE = BASE_DIR / "adaptive_storage.db"  # element fingerprints for Scrapling's adaptive feature
+REQUEST_DELAY = 0.5  # seconds to wait between two requests
+DEFAULT_MAX_PAGES = 5
+
+# Order matters: if both appear in the text, "cancelled" wins
+STATUS_KEYWORDS = {
+    "cancelled": ("abgesagt", "fällt aus", "entfällt", "cancelled", "canceled", "annulé", "annullato"),
+    "postponed": ("verschoben", "neuer termin", "postponed", "rescheduled", "reporté", "rinviato"),
+}
+
+FIELDS = ("title", "description", "image_url", "event_link", "date", "time", "status", "genre")
+JOINED_FIELDS = {"description": "\n\n", "genre": ", "}  # join all matches instead of taking only the first
+
+VENUE_OPTIONS = ("name", "url", "selectors", "javascript", "detail", "fetch_options", "next_page", "max_pages")
+SPEC_OPTIONS = ("css", "attr", "regex")  # keys of a selector written as { css = …, regex = … }
+
+log = logging.getLogger("venue_scraper")
+
+
+# ============================================================================
+# Configuration (venues.toml)
+# ============================================================================
+
+
+def _warn_unknown(venue: str, keys: Any, allowed: tuple[str, ...], prefix: str = "") -> None:
+    for key in keys:
+        if key not in allowed:
+            log.warning("[%s] Unknown option '%s%s' is ignored. Allowed: %s", venue, prefix, key, ", ".join(allowed))
+
+
+def _check_fields(venue: str, section: str, table: Any, allowed: tuple[str, ...]) -> None:
+    if not isinstance(table, dict):
+        raise ValueError(f"[{venue}] '{section}' must be a table, e.g. [venue.{section}]")
+    _warn_unknown(venue, table, allowed, f"{section}.")
+    for field, spec in table.items():
+        for item in spec if isinstance(spec, list) else [spec]:
+            if isinstance(item, dict):
+                _warn_unknown(venue, item, SPEC_OPTIONS, f"{section}.{field}.")
+
+
+def load_venues(path: Path) -> list[dict[str, Any]]:
+    """Reads the venues from the TOML file. A missing name/url stops the run, unknown options only warn."""
+    with path.open("rb") as f:
+        data = tomllib.load(f)
+    venues = data.get("venue", [])
+    if not isinstance(venues, list):
+        raise ValueError("each venue must start with [[venue]] (two brackets)")
+    for key in data.keys() - {"venue"}:
+        log.warning("%s: unknown section '%s' is ignored (each venue starts with [[venue]])", path.name, key)
+    names: set[str] = set()
+    for number, venue in enumerate(venues, 1):
+        label = venue.get("name") or f"venue no. {number}"
+        for key in ("name", "url"):
+            if not isinstance(venue.get(key), str) or not venue[key].strip():
+                raise ValueError(f"[{label}] '{key}' is missing")
+        if venue["name"] in names:
+            raise ValueError(f"[{label}] the name is used twice")
+        names.add(venue["name"])
+        _warn_unknown(label, venue, VENUE_OPTIONS)
+        if "selectors" in venue:
+            _check_fields(label, "selectors", venue["selectors"], ("event", *FIELDS))
+        if isinstance(venue.get("detail"), dict):
+            _check_fields(label, "detail", venue["detail"], FIELDS)
+    return venues
+
+
+# ============================================================================
+# Date & time
+# ============================================================================
+
+MONTHS = {
+    1: ("januar", "jänner", "january", "janvier", "gennaio", "jan", "jän", "janv"),
+    2: ("februar", "february", "février", "fevrier", "febbraio", "feb", "febr", "févr", "fév"),
+    3: ("märz", "maerz", "march", "mars", "marzo", "mär", "mrz", "mar"),
+    4: ("april", "avril", "aprile", "apr", "avr"),
+    5: ("mai", "may", "maggio", "mag"),
+    6: ("juni", "june", "juin", "giugno", "jun", "giu"),
+    7: ("juli", "july", "juillet", "luglio", "jul", "juil", "lug"),
+    8: ("august", "août", "aout", "agosto", "aug", "ago"),
+    9: ("september", "septembre", "settembre", "sept", "sep", "set"),
+    10: ("oktober", "october", "octobre", "ottobre", "okt", "oct", "ott"),
+    11: ("november", "novembre", "nov"),
+    12: ("dezember", "december", "décembre", "decembre", "dicembre", "dez", "dec", "déc", "dic"),
+}
+_MONTH_LOOKUP = {name: num for num, names in MONTHS.items() for name in names}
+_MONTH_ALT = "|".join(sorted(map(re.escape, _MONTH_LOOKUP), key=len, reverse=True))
+# Abbreviations that are often not a month when they come before a number – they only count if no other date matches
+WEEKDAY_MONTHS = {"mar"}  # mardi/martedì: "mar. 05.11." is 5 November (not March; "Mar 5, 2026" stays March)
+WORD_MONTHS = {"set", "ago", "mag"}  # "DJ Set 2", "Mag 3" …
+
+RE_ISO_DATE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})")
+RE_ISO_TIME = re.compile(r"\d{4}-\d{1,2}-\d{1,2}[T ](\d{2}):(\d{2})")
+RE_NUM_DATE = re.compile(
+    r"(?<![\d.])(\d{1,2})\.\s?(\d{1,2})\.(?:\s?(\d{4})|(\d{2}))?(?![\d:])"  # 31.10. / 31.10.2026 / 31.10.26
+    r"|(?<![\d/])(\d{1,2})/(\d{1,2})/(\d{4}|\d{2})(?!\d)"  # 31/10/2026
+)
+RE_DMY_NAME = re.compile(
+    rf"(?<!\d)(\d{{1,2}})(?:\.|er|st|nd|rd|th)?\s*(?:de\s+)?({_MONTH_ALT})\b\.?(?:,?\s*(\d{{4}}))?", re.I
+)
+RE_MDY_NAME = re.compile(rf"\b({_MONTH_ALT})\b\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?\b(?:,?\s*(\d{{4}}))?", re.I)
+RE_YEAR = re.compile(r"\b(20\d{2})\b")
+RE_ANY_DATE = re.compile(rf"{RE_ISO_DATE.pattern}|{RE_NUM_DATE.pattern}|{RE_DMY_NAME.pattern}", re.I)
+
+# A time must not continue a number ("20:30:00" holds no second time "30:00"),
+# but it may follow a label directly ("portes:20h30", "Doors:19:00")
+_NOT_IN_NUMBER = r"(?<![\d.])(?<!\d:)"
+TIME_PATTERNS = (
+    re.compile(_NOT_IN_NUMBER + r"(\d{1,2}):(\d{2})(?:\s*([ap])\.?m\b\.?)?", re.I),  # 20:00, 8:00 pm
+    re.compile(_NOT_IN_NUMBER + r"(\d{1,2})\.(\d{2})\s*uhr\b", re.I),  # 20.30 Uhr
+    re.compile(_NOT_IN_NUMBER + r"(\d{1,2})h(\d{2})\b", re.I),  # 20h30
+    re.compile(_NOT_IN_NUMBER + r"(1[2-9]|2[0-3])h\b", re.I),  # 20h
+    re.compile(_NOT_IN_NUMBER + r"(\d{1,2})\s*uhr\b", re.I),  # 20 Uhr
+    re.compile(_NOT_IN_NUMBER + r"(\d{1,2})\s*([ap])\.?m\b\.?", re.I),  # 8pm
+)
+START_WORDS = ("start", "beginn", "begin", "konzert", "show", "concert", "début", "debut", "inizio")
+DOOR_WORDS = ("tür", "tuer", "einlass", "door", "ouverture", "portes", "apertura")
+# Separators between a time's label and earlier text: in "Concert 27.11. – portes:20h30" only "portes" is the label
+RE_LABEL_BREAK = re.compile(r"[|/,;–—]|\s-\s")
+
+
+def _make_date(day: int, month: int, year: int | None, context: str) -> str | None:
+    if year is None and (m := RE_YEAR.search(context)):
+        year = int(m.group(1))
+    if year is not None and year < 100:
+        year += 2000
+    try:
+        if year is not None:
+            return date(year, month, day).isoformat()
+        # No year: take the next occurrence; dates up to 60 days in the past still count as this year
+        today = date.today()
+        candidate = date(today.year, month, day)
+        if candidate < today - timedelta(days=60):
+            candidate = date(today.year + 1, month, day)
+        return candidate.isoformat()
+    except ValueError:
+        return None
+
+
+def parse_date(text: str | None) -> str | None:
+    """Finds the first date in the text (ISO, 31.10.2026, 31. Okt, Oct 31, 1er novembre …) → YYYY-MM-DD."""
+    if not text:
+        return None
+    candidates = []  # (position, day, month, year, doubtful)
+    for m in RE_ISO_DATE.finditer(text):
+        candidates.append((m.start(), int(m.group(3)), int(m.group(2)), int(m.group(1)), False))
+    for m in RE_NUM_DATE.finditer(text):
+        if m.group(1):
+            year = m.group(3) or m.group(4)
+            candidates.append((m.start(), int(m.group(1)), int(m.group(2)), int(year) if year else None, False))
+        else:
+            candidates.append((m.start(), int(m.group(5)), int(m.group(6)), int(m.group(7)), False))
+    for m in RE_DMY_NAME.finditer(text):
+        month = _MONTH_LOOKUP[m.group(2).lower()]
+        candidates.append((m.start(), int(m.group(1)), month, int(m.group(3)) if m.group(3) else None, False))
+    other_starts = {c[0] for c in candidates}
+    for m in RE_MDY_NAME.finditer(text):
+        name = m.group(1).lower()
+        # Doubtful: a common word ("DJ Set 2") or a weekday whose number starts another date ("mar. 05.11.")
+        doubtful = name in WORD_MONTHS or (name in WEEKDAY_MONTHS and m.start(2) in other_starts)
+        candidates.append((m.start(), int(m.group(2)), _MONTH_LOOKUP[name], int(m.group(3)) if m.group(3) else None, doubtful))
+    for _, day, month, year, _ in sorted(candidates, key=lambda c: (c[4], c[0])):
+        if 1 <= month <= 12 and 1 <= day <= 31 and (iso := _make_date(day, month, year, text)):
+            return iso
+    return None
+
+
+def find_time(text: str | None) -> tuple[str, str] | None:
+    """Finds the start time → ("20:00", matched snippet). "Start/Beginn" beats "doors/Einlass"."""
+    if not text:
+        return None
+    text = RE_ANY_DATE.sub(" | ", text)  # "05.11.2026" must not be read as 05:11
+    found = []
+    for pattern in TIME_PATTERNS:
+        for m in pattern.finditer(text):
+            if any(m.start() < end and start < m.end() for start, end, *_ in found):
+                continue  # already matched by a more specific pattern
+            groups = m.groups()
+            hour = int(groups[0])
+            minute = int(groups[1]) if len(groups) > 1 and groups[1] and groups[1].isdigit() else 0
+            meridiem = next((g for g in groups[1:] if g and g.isalpha()), None)
+            if meridiem:
+                hour = hour % 12 + (12 if meridiem.lower() == "p" else 0)
+            if hour <= 23 and minute <= 59:
+                found.append((m.start(), m.end(), f"{hour:02d}:{minute:02d}"))
+    if not found:
+        return None
+    found.sort()
+    tagged = []
+    for i, (start, end, value) in enumerate(found):
+        before = text[found[i - 1][1] if i else max(0, start - 30) : start]
+        snippet = (before[-20:] + text[start:end]).strip(" ,;|/()-")
+        label = RE_LABEL_BREAK.split(before)[-1].lower()  # only the words that belong to this time
+        tagged.append((value, snippet, any(w in label for w in START_WORDS), any(w in label for w in DOOR_WORDS)))
+    for value, snippet, is_start, _ in tagged:
+        if is_start:
+            return value, snippet
+    for value, snippet, _, is_door in tagged:
+        if not is_door:
+            return value, snippet
+    return tagged[0][0], tagged[0][1]
+
+
+def time_from_iso(text: str | None) -> str | None:
+    m = RE_ISO_TIME.search(text or "")
+    if m and (m.group(1), m.group(2)) != ("00", "00"):  # 00:00 is usually just a placeholder
+        return f"{m.group(1)}:{m.group(2)}"
+    return None
+
+
+# ============================================================================
+# Text, image and link helpers
+# ============================================================================
+
+SRC_ATTRS = ("data-src", "data-lazy-src", "data-original", "src")  # lazy-loading attributes first
+SRCSET_ATTRS = ("data-srcset", "srcset")
+RE_NOT_A_PHOTO = re.compile(r"placeholder|blank|spacer|\.svg(?:[?#]|$)", re.I)  # stand-ins and icons
+RE_BG_URL = re.compile(r"url\(\s*['\"]?([^'\")]+)")
+RE_TAGS = re.compile(r"<[^>]+>")
+
+
+def clean(text: Any) -> str:
+    return re.sub(r"\s+", " ", str(text or "").replace("\xa0", " ")).strip()
+
+
+def node_text(node: Selector) -> str:
+    return clean(node.get_all_text(separator=" ", strip=True))
+
+
+def prop_text(node: Selector) -> str:
+    """Like node_text, but reads the content value of schema.org microdata (<meta itemprop="…" content="…">)."""
+    return clean(node.attrib.get("content")) if node.tag == "meta" else node_text(node)
+
+
+RE_MEDIA_URL = re.compile(r"\.(?:jpe?g|png|gif|webp|avif|svg|pdf|mp3|mp4)(?:[?#].*)?$", re.I)
+
+
+def valid_href(href: str) -> bool:
+    href = href.strip()
+    return bool(href) and not href.startswith(("#", "javascript:", "mailto:", "tel:"))
+
+
+def page_href(href: str) -> bool:
+    """Link to a page (not to an image/PDF) – used when event_link is detected automatically."""
+    return valid_href(href) and not RE_MEDIA_URL.search(href.strip())
+
+
+def _real_image(value: str) -> bool:
+    return bool(value) and not value.startswith("data:") and not RE_NOT_A_PHOTO.search(value)
+
+
+def largest_in_srcset(srcset: str) -> tuple[str, int]:
+    """The biggest image of a srcset ("a.jpg 300w, b.jpg 1200w" → b.jpg) and how many sizes it offers."""
+    best, best_size, count = "", -1.0, 0
+    for candidate in re.split(r",\s+", srcset.strip()):
+        url, *descriptor = candidate.split() or [""]
+        if not _real_image(url):
+            continue
+        count += 1
+        size = descriptor[0][:-1] if descriptor and descriptor[0][-1:] in ("w", "x") else ""
+        size = float(size) if size.replace(".", "", 1).isdigit() else 0.0
+        if size > best_size:
+            best, best_size = url, size
+    return best, count
+
+
+def image_url(node: Selector) -> str:
+    """Image of an element. If a srcset offers several sizes, the largest one wins; a single srcset entry is
+    often just a thumbnail, so then src (or a lazy-loading data-src) is taken. <img> beats <source>, which
+    usually only holds WebP/AVIF copies. Placeholders and SVG icons are skipped."""
+    imgs = [node] if node.tag in ("img", "source") else [*node.css("img"), *node.css("source")]
+    for img in imgs:
+        src = ""
+        for attr in SRC_ATTRS:
+            if _real_image(value := (img.attrib.get(attr) or "").strip()):
+                src = value
+                break
+        best, count = "", 0
+        for attr in SRCSET_ATTRS:
+            best, count = largest_in_srcset(img.attrib.get(attr) or "")
+            if best:
+                break
+        if value := (best if best and (count > 1 or not src) else src):
+            return node.urljoin(value)
+    for el in [node, *node.css("[style*='url(']")]:
+        if m := RE_BG_URL.search(el.attrib.get("style", "")):
+            return node.urljoin(m.group(1))
+    return ""
+
+
+def unwrap_image_service(url: str) -> str:
+    """Image services like Next.js' /_next/image?url=…&w=256 deliver a resized copy (often WebP, sent as a
+    download instead of shown); the original image is in their url parameter."""
+    inner = (parse_qs(urlparse(url).query).get("url") or [""])[0]
+    if inner and RE_MEDIA_URL.search(inner) and inner.startswith(("http://", "https://", "/")):
+        return inner if inner.startswith("http") else urljoin(url, inner)
+    return url
+
+
+def link_url(node: Selector) -> str:
+    candidates = [node] if node.tag == "a" else [*node.css("a[href]"), *(a for a in node.iterancestors() if a.tag == "a")]
+    for a in candidates:
+        href = a.attrib.get("href", "")
+        if valid_href(href):
+            return node.urljoin(href.strip())
+    return ""
+
+
+def detect_status(*texts: str | None) -> str | None:
+    blob = " ".join(t for t in texts if t).lower()
+    for status, words in STATUS_KEYWORDS.items():
+        if any(w in blob for w in words):
+            return status
+    return None
+
+
+_STATUS_ALT = "|".join(re.escape(w) for words in STATUS_KEYWORDS.values() for w in words)
+RE_STATUS_PREFIX = re.compile(rf"^[\s*!+\[(]*(?:{_STATUS_ALT})[\s*!:\])–-]*", re.I)
+RE_STATUS_SUFFIX = re.compile(rf"[\s–-]*[(\[]\s*(?:{_STATUS_ALT})\s*[)\]]\s*$", re.I)
+
+
+def strip_status(title: str) -> str:
+    """"ABGESAGT: Band XY" / "Band XY (postponed)" → "Band XY" (the status goes into the status field)."""
+    stripped = RE_STATUS_SUFFIX.sub("", RE_STATUS_PREFIX.sub("", title)).strip()
+    return stripped or title
+
+
+# ============================================================================
+# Selectors & Scrapling's adaptive feature
+# ============================================================================
+
+RE_PSEUDO = re.compile(r"::(?:text|attr\(\s*([\w:.-]+)\s*\))\s*$")
+
+
+def parse_spec(spec: Any) -> list[dict[str, Any]]:
+    """Field selector (str | dict | list of them) → [{css, attr, text, regex}, …] (one alternative per entry)."""
+    alternatives = []
+    for item in spec if isinstance(spec, list) else [spec]:
+        if isinstance(item, str):
+            item = {"css": item}
+        css, attr, text = item.get("css", "").strip(), item.get("attr"), False
+        if m := RE_PSEUDO.search(css):
+            css, attr, text = css[: m.start()].strip(), m.group(1), m.group(1) is None
+        alternatives.append({"css": css, "attr": attr, "text": text, "regex": item.get("regex")})
+    return alternatives
+
+
+def read_node(node: Selector, field: str, alt: dict[str, Any]) -> str:
+    if alt["attr"]:
+        value = clean(node.attrib.get(alt["attr"], ""))
+        return node.urljoin(value) if value and field in ("image_url", "event_link") else value
+    if not alt["text"]:
+        if field == "image_url":
+            return image_url(node)
+        if field == "event_link":
+            return link_url(node)
+    return prop_text(node)
+
+
+def machine_datetime(node: Selector) -> str:
+    """datetime/content attribute of a <time> or schema.org element (on the element itself or below it)."""
+    for el in [node, *node.css("[datetime], [itemprop=startDate]")]:
+        if value := el.attrib.get("datetime") or el.attrib.get("content"):
+            return value
+    return ""
+
+
+def apply_regex(value: str, regex: str | None) -> str:
+    if not regex or not value:
+        return value
+    m = re.search(regex, value, re.I | re.S)
+    if not m:
+        return ""
+    return clean(m.group(1) if m.groups() else m.group(0))
+
+
+def values_from_nodes(nodes: list[Selector], field: str, alt: dict[str, Any]) -> tuple[str, str]:
+    """Matches → (value, machine-readable date). For description/genre all matches are joined."""
+    values = []
+    for node in nodes:
+        value = apply_regex(read_node(node, field, alt), alt["regex"])
+        if value and value not in values:
+            values.append(value)
+    if not values:
+        return "", ""
+    machine = machine_datetime(nodes[0]) if field in ("date", "time") and not alt["attr"] else ""
+    value = JOINED_FIELDS[field].join(values) if field in JOINED_FIELDS else values[0]
+    return value, machine
+
+
+RE_SAFE_CLASS = re.compile(r"^-?[A-Za-z_][\w-]*$")
+
+
+def relative_selector(node: Selector, container_path: str, use_last: bool = False) -> str:
+    """CSS path from the container (given as its generate_full_css_selector) down to node.
+
+    Classes are kept, positions only where needed. use_last writes the last element as :last-of-type
+    instead of :nth-of-type(n) – this fits better when events have a different number of paragraphs.
+    """
+    segments = node.generate_full_css_selector[len(container_path) + 3 :].split(" > ")
+    parts, el = [], node
+    for segment in reversed(segments):
+        classes = [c for c in el.attrib.get("class", "").split() if RE_SAFE_CLASS.match(c)]
+        part = el.tag + "".join(f".{c}" for c in classes)
+        same_tag = [s for s in el.parent.children if s.tag == el.tag]
+        peers = [s for s in same_tag if set(classes) <= set(s.attrib.get("class", "").split())]
+        if len(peers) > 1 and (m := re.search(r":nth-of-type\((\d+)\)", segment)):
+            position = int(m.group(1))
+            if position == 1:
+                part += ":first-of-type"
+            elif use_last and position == len(same_tag):
+                part += ":last-of-type"
+            else:
+                part += m.group(0)
+        parts.append(part)
+        el = el.parent
+    return " > ".join(reversed(parts))
+
+
+class Extractor:
+    """Applies a venue's selectors and takes care of Scrapling's adaptive feature.
+
+    As long as a selector matches, the fingerprint of its first match is saved (once per run).
+    If it no longer matches anywhere on the page, Scrapling relocates the element from that fingerprint;
+    a new selector relative to the event container is derived from the result and applied to all events.
+    A field that is missing in only some events is considered normal – no adaptive lookup then.
+    """
+
+    def __init__(self, venue: dict[str, Any]):
+        self.key = re.sub(r"\W+", "-", venue["name"].lower()).strip("-")
+        self.saved: set[str] = set()
+        self.matched: set[str] = set()
+        self.relocated: set[str] = set()
+
+    def _remember(self, node: Selector, ident: str) -> None:
+        self.matched.add(ident)
+        if ident not in self.saved:
+            node.save(node, ident)
+            self.saved.add(ident)
+
+    def _relocate(self, node: Selector, css: str, ident: str) -> Selector | None:
+        """Scrapling's relocation; on a tie, the element whose child elements best match the saved
+        fingerprint wins (e.g. <p><br>Text</p> vs. <p>Text</p>), otherwise the first one in the document."""
+        candidates = list(node.css(css, identifier=ident, adaptive=True))
+        if len(candidates) <= 1:
+            return candidates[0] if candidates else None
+        wanted = tuple((node.retrieve(ident) or {}).get("children") or ())
+        return max(candidates, key=lambda c: SequenceMatcher(None, wanted, tuple(ch.tag for ch in c.children)).ratio())
+
+    def _report(self, ident: str, css: str, count: int, suggestion: str = "") -> None:
+        if ident not in self.relocated:
+            self.relocated.add(ident)
+            log.warning(
+                "Selector %r no longer matches – Scrapling found %d element(s) adaptively. "
+                "Please update the selector%s.", css, count,
+                f", suggestion: {suggestion!r}" if suggestion else "",
+            )
+
+    def find_containers(self, page: Selector, css: str) -> list[Selector]:
+        ident = f"{self.key}::event"
+        if hits := list(page.css(css)):
+            self._remember(hits[0], ident)
+            return hits
+        if not page.retrieve(ident):
+            return []
+        if (first := self._relocate(page, css, ident)) is None:
+            return []
+        # only the first event is saved → find the others with Scrapling's find_similar
+        relocated = [first, *first.find_similar()]
+        self._report(ident, css, len(relocated))
+        return relocated
+
+    def select_in_containers(
+        self, page: Selector, containers: list[Selector], css: str, ident: str
+    ) -> list[list[Selector]]:
+        if not css:
+            return [[c] for c in containers]
+        hits = [list(c.css(css)) for c in containers]
+        if first := next((h[0] for h in hits if h), None):
+            self._remember(first, ident)
+            return hits
+        if not containers or not page.retrieve(ident):
+            return hits
+        # Relocate on the whole page: the best match lies in the event whose element was saved
+        if (best := self._relocate(page, css, ident)) is not None:
+            path = best.generate_full_css_selector
+            owner = next((p for p in (c.generate_full_css_selector for c in containers) if path.startswith(p + " > ")), "")
+            if owner:
+                # two variants (nth-of-type vs. last-of-type) – the one that matches in more events wins
+                variants = dict.fromkeys(relative_selector(best, owner, use_last) for use_last in (False, True))
+                derived_hits = [(v, [list(c.css(v)) for c in containers]) for v in variants]
+                derived, hits = max(derived_hits, key=lambda vh: sum(map(bool, vh[1])))
+                if found := sum(map(bool, hits)):
+                    self._report(ident, css, found, derived)
+                    return hits
+        # Fallback: relocate in each event separately
+        hits = [[hit] if (hit := self._relocate(c, css, ident)) is not None else [] for c in containers]
+        if found := sum(map(bool, hits)):
+            self._report(ident, css, found)
+        return hits
+
+    def select_on_page(self, page: Selector, css: str, ident: str) -> list[Selector]:
+        if hits := list(page.css(css)):
+            self._remember(hits[0], ident)
+            return hits
+        if ident in self.matched or not page.retrieve(ident):
+            return []  # already matched in this run → the field is simply missing on this page
+        if (hit := self._relocate(page, css, ident)) is None:
+            return []
+        self._report(ident, css, 1, hit.generate_css_selector)
+        return [hit]
+
+
+# ============================================================================
+# Automatic detection (JSON-LD & heuristics)
+# ============================================================================
+
+
+def _walk_jsonld(data: Any) -> Iterator[dict]:
+    if isinstance(data, list):
+        for item in data:
+            yield from _walk_jsonld(item)
+    elif isinstance(data, dict):
+        types = data.get("@type")
+        types = types if isinstance(types, list) else [types]
+        if any(isinstance(t, str) and t.endswith("Event") for t in types):
+            yield data
+        for key in ("@graph", "itemListElement", "item", "subEvent", "event", "events"):
+            if key in data:
+                yield from _walk_jsonld(data[key])
+
+
+def jsonld_events(page: Selector) -> list[dict]:
+    events = []
+    for script in page.css("script[type='application/ld+json']"):
+        try:
+            events.extend(_walk_jsonld(json.loads(str(script.text or ""), strict=False)))
+        except ValueError:
+            continue
+    return events
+
+
+def record_from_jsonld(ev: dict, page: Selector) -> dict[str, str]:
+    image = ev.get("image")
+    if isinstance(image, list):
+        image = image[0] if image else ""
+    if isinstance(image, dict):
+        image = image.get("url") or image.get("contentUrl") or ""
+    url = ev.get("url") or ev.get("@id") or ""
+    performers = ev.get("performer") or []
+    performers = performers if isinstance(performers, list) else [performers]
+    genres = [ev.get("genre")] + [p.get("genre") for p in performers if isinstance(p, dict)]
+    genres = [g for item in genres for g in (item if isinstance(item, list) else [item]) if isinstance(g, str) and g]
+    start = str(ev.get("startDate") or "")
+    return {
+        "title": clean(html.unescape(str(ev.get("name") or ""))),
+        "description": clean(html.unescape(RE_TAGS.sub(" ", str(ev.get("description") or "")))),
+        "image_url": page.urljoin(image) if isinstance(image, str) and image else "",
+        "event_link": page.urljoin(url) if isinstance(url, str) and valid_href(url) else "",
+        "date": start,
+        "_dt": start,
+        "status": str(ev.get("eventStatus") or ""),  # schema.org/EventCancelled contains "cancelled"
+        "genre": ", ".join(dict.fromkeys(genres)),
+    }
+
+
+def date_elements(node: Selector) -> list[Selector]:
+    """The innermost elements whose text contains a date.
+
+    Not Scrapling's find_by_regex: it only reads the text before an element's first child and so misses
+    dates after a line break, as in <p>Halle 622<br>04.11.2026</p>.
+    """
+    children = [c for c in node.children if c.tag not in ("script", "style") and RE_ANY_DATE.search(node_text(c))]
+    if not children:
+        return [node]
+    return [el for child in children for el in date_elements(child)]
+
+
+RE_DIGIT = re.compile(r"\d")
+
+
+def stable_classes(el: Selector) -> set[str]:
+    """Classes several events can share – without one-off classes like "post-8748" (WordPress)."""
+    return {c for c in el.attrib.get("class", "").split() if not RE_DIGIT.search(c)}
+
+
+def same_kind(a: set[str], b: set[str]) -> bool:
+    """Blocks of the same kind share at least half of their classes (counted on the one with fewer).
+
+    So "event" and "event sold-out" match, and so do WordPress blocks that differ in their tag-… classes.
+    """
+    if not a or not b:
+        return a == b
+    return len(a & b) * 2 >= min(len(a), len(b))
+
+
+def guess_containers(page: Selector) -> list[Selector]:
+    """Finds repeating sibling blocks that each contain a date (= the event list)."""
+    nodes = list(page.css("time"))
+    if len(nodes) < 2:
+        body = next(iter(page.css("body")), page)
+        nodes = date_elements(body) if RE_ANY_DATE.search(node_text(body)) else []
+    has_date = lambda el: bool(el.css("time")) or bool(RE_ANY_DATE.search(node_text(el)))
+    groups: dict[str, list[Selector]] = {}
+    votes: Counter[str] = Counter()
+    for node in nodes:
+        el = node
+        while (parent := el.parent) is not None and el.tag not in ("body", "html"):
+            own, siblings = stable_classes(el), list(parent.children)
+            peers = tuple(i for i, s in enumerate(siblings) if s.tag == el.tag and same_kind(own, stable_classes(s)))
+            if len(peers) >= 2:
+                key = f"{parent.generate_full_css_selector} > {peers}"
+                if key not in groups:
+                    groups[key] = [siblings[i] for i in peers if has_date(siblings[i])]
+                if len(groups[key]) >= 2:
+                    votes[key] += 1
+                    break
+            el = parent
+    if not votes:
+        return []
+    key, _ = votes.most_common(1)[0]
+    return groups[key]
+
+
+RE_HASHED_CLASS = re.compile(r"^(.+__)(?=.*[A-Z0-9])[A-Za-z0-9-]{5}$")  # "events_event__zMaGU" (changes on every rebuild)
+JUNK_CLASSES = {"undefined", "null", "none", "true", "false"}
+
+
+def _hint_part(css_class: str) -> str:
+    if css_class in JUNK_CLASSES or not RE_SAFE_CLASS.match(css_class):
+        return ""
+    if m := RE_HASHED_CLASS.match(css_class):
+        return f"[class*='{m.group(1)}']"
+    return "" if RE_DIGIT.search(css_class) else f".{css_class}"
+
+
+def css_hint(containers: list[Selector], page: Selector) -> str:
+    """Selector for the detected event blocks, e.g. 'section.viz-event-list-box'.
+
+    Uses only classes that all blocks share (not "post-8748" & co.) and leaves out junk like "undefined".
+    Generated classes like "events_event__zMaGU" become [class*='events_event__'], so the selector keeps
+    working after the website is rebuilt. Adds classes only until the selector matches no more than the blocks.
+    """
+    first = containers[0]
+    others = [set(o.attrib.get("class", "").split()) for o in containers[1:]]
+    shared = [c for c in dict.fromkeys(first.attrib.get("class", "").split()) if all(c in o for o in others)]
+    hint = first.tag
+    for part in filter(None, map(_hint_part, shared)):
+        hint += part
+        if len(page.css(hint)) <= len(containers):
+            break
+    return hint
+
+
+# .vevent .summary / .h-event .p-name: event titles in microformats (often on WordPress sites)
+TITLE_CSS = ("h1, h2, h3, h4, h5, h6, [itemprop=name], .vevent .summary, .h-event .p-name, "
+             "[class*=title], [class*=Title], [class*=headline]")
+DESC_CSS = "[itemprop=description], [class*=desc], [class*=teaser], [class*=excerpt], [class*=summary], [class*=intro], p"
+DATE_CSS = "[datetime], [itemprop=startDate], [class*=date], [class*=Date], [class*=datum], time"
+TIME_CSS = "[class*=time], [class*=Time], [class*=zeit], [class*=uhr], [class*=doors], [class*=start]"
+GENRE_CSS = "[class*=genre], [class*=Genre], [class*=sparte], [class*=categor], [class~=tag], [class*=tags]"
+STATUS_CSS = "[class*=status], [class*=cancel], [class*=badge], [class*=label], [class*=hint], [class*=notice], [class*=flag]"
+
+
+def guess_field(container: Selector, field: str, rec: dict[str, str]) -> None:
+    """Fills a field that has no selector by guessing from the event container."""
+    if field == "title":
+        for node in container.css(TITLE_CSS):
+            text = node_text(node)
+            if text and len(text) < 200 and not (len(text) < 25 and parse_date(text)):
+                rec["title"], rec["_title_link"] = text, link_url(node)
+                return
+    elif field == "event_link":
+        own_host = urlparse(container.url).netloc
+        links = [container] if container.tag == "a" else []
+        links += list(container.css("a[href]"))
+        urls = [rec.get("_title_link", "")] + [container.urljoin(a.attrib.get("href", "").strip()) for a in links]
+        urls = [u for u in urls if page_href(u)]
+        rec["event_link"] = next((u for u in urls if urlparse(u).netloc == own_host), urls[0] if urls else "")
+    elif field == "image_url":
+        rec["image_url"] = image_url(container)
+    elif field == "date":
+        for node in container.css(DATE_CSS):
+            text, machine = node_text(node), machine_datetime(node)
+            if parse_date(machine) or parse_date(text):
+                rec["date"], rec["_dt"] = text or machine, machine
+                return
+        rec["date"] = (m.group(0) if (m := RE_ANY_DATE.search(node_text(container))) else "")
+    elif field == "time":
+        for node in container.css(TIME_CSS):
+            if find_time(text := node_text(node)):
+                rec["time"] = text
+                return
+        if hit := find_time(node_text(container)):
+            rec["time"] = hit[1]
+    elif field == "description":
+        title = rec.get("title", "")
+        texts = [t for t in map(prop_text, container.css(DESC_CSS)) if len(t) >= 30 and t != title]
+        rec["description"] = max(texts, key=len, default="")
+    elif field == "genre":
+        texts = [t for t in map(node_text, container.css(GENRE_CSS)) if t and len(t) < 80]
+        rec["genre"] = ", ".join(dict.fromkeys(texts))
+    elif field == "status":
+        rec["status"] = " ".join(node_text(n) for n in container.css(STATUS_CSS))
+
+
+def heading_date(container: Selector, event_paths: set[str], list_path: str) -> tuple[str, str]:
+    """Date of the day heading an event is listed under – for event blocks without a date of their own.
+
+    Many sites group events by day ("Fri 6 November", then that day's events). Walks back from the block,
+    on its own level and the levels above, and takes the nearest short text with a date that is not part
+    of an event. event_paths holds the CSS paths of all events and their ancestors; list_path is the
+    element holding all events – the search never goes beyond it, so no date from elsewhere is taken.
+    """
+    el = container
+    while el.parent is not None and not (list_path + " > ").startswith(el.generate_full_css_selector + " > "):
+        sibling = el.previous
+        while sibling is not None:
+            if sibling.generate_full_css_selector not in event_paths:  # skip other events
+                text, machine = node_text(sibling), machine_datetime(sibling)
+                if len(text) <= 80 and (parse_date(machine) or parse_date(text)):
+                    return text or machine, machine
+            sibling = sibling.previous
+        el = el.parent
+    return "", ""
+
+
+# ============================================================================
+# Extraction
+# ============================================================================
+
+
+@dataclass
+class ScrapeInfo:
+    """What happened while scraping one venue – shown in the log."""
+
+    method: str = ""  # how the events were found: "selectors", "schema.org data", "automatic", …
+    hint: str = ""  # event selector found by the automatic detection
+    pages: int = 0
+    detail_pages: int = 0
+    detail_errors: int = 0
+    untitled: int = 0  # event blocks skipped because no title was found
+
+
+def extract_from_containers(
+    page: Selector, containers: list[Selector], selectors: dict[str, Any], ex: Extractor
+) -> list[dict]:
+    records: list[dict[str, str]] = [{} for _ in containers]
+    for field in FIELDS:
+        if field not in selectors:
+            continue
+        for i, alt in enumerate(parse_spec(selectors[field])):
+            hits = ex.select_in_containers(page, containers, alt["css"], f"{ex.key}::{field}::{i}")
+            for rec, nodes in zip(records, hits):
+                if not rec.get(field) and nodes:
+                    rec[field], machine = values_from_nodes(nodes, field, alt)
+                    if machine:
+                        rec["_dt"] = machine
+    event_paths: set[str] = set()
+    for container, rec in zip(containers, records):
+        for field in FIELDS:
+            if not rec.get(field):
+                guess_field(container, field, rec)
+        if not rec.get("date") and len(containers) > 1:  # date only in a day heading above the events?
+            if not event_paths:
+                paths = [c.generate_full_css_selector.split(" > ") for c in containers]
+                event_paths = {" > ".join(p[:i]) for p in paths for i in range(1, len(p) + 1)}
+                list_path = " > ".join(os.path.commonprefix(paths))
+            rec["date"], machine = heading_date(container, event_paths, list_path)
+            rec["_dt"] = rec.get("_dt") or machine
+    return records
+
+
+def extract_listing(page: Selector, venue: dict[str, Any], ex: Extractor, info: ScrapeInfo) -> list[dict]:
+    selectors = venue.get("selectors") or {}
+    if "event" in selectors:
+        info.method = "selectors"
+        containers = ex.find_containers(page, selectors["event"])
+        if not containers:
+            log.warning("Event selector %r matches nothing (not even adaptively). %s", selectors["event"], why_no_events(page, venue))
+        return extract_from_containers(page, containers, selectors, ex)
+    if not selectors and (events := jsonld_events(page)):
+        info.method = "schema.org data"
+        return [record_from_jsonld(ev, page) for ev in events]
+    info.method = "automatic + selectors" if selectors else "automatic"
+    containers = guess_containers(page)
+    if containers:
+        info.hint = info.hint or css_hint(containers, page)
+    else:
+        log.warning("No events detected automatically. %s", why_no_events(page, venue))
+    return extract_from_containers(page, containers, selectors, ex)
+
+
+def why_no_events(page: Selector, venue: dict[str, Any]) -> str:
+    """Likely reason for an empty page: pages that load their events with JavaScript show (almost) no dates
+    without a browser, pages with the events in the HTML show many."""
+    dates = len(RE_ANY_DATE.findall(node_text(next(iter(page.css("body")), page))))
+    if dates >= 3:
+        fix = "the 'event' selector probably doesn't fit" if "event" in (venue.get("selectors") or {}) else "add an 'event' selector"
+        return f"The page contains {dates} dates, so the events are in the HTML – {fix}."
+    if not venue.get("javascript"):
+        return "The page shows (almost) no dates, so it probably loads its events with JavaScript – try javascript = true."
+    return "Even in the browser the page shows (almost) no dates – check the URL, or wait for the events with fetch_options.wait_selector."
+
+
+def fill_from_page_meta(rec: dict[str, str], page: Selector) -> None:
+    """Fills empty fields from the JSON-LD or og: metadata of a detail page."""
+    if events := jsonld_events(page):
+        for field, value in record_from_jsonld(events[0], page).items():
+            if value and not rec.get(field):
+                rec[field] = value
+    def meta(name: str) -> str:
+        nodes = page.css(f"meta[property='{name}'], meta[name='{name}']")
+        return next((value for n in nodes if (value := clean(n.attrib.get("content")))), "")
+
+    if not rec.get("image_url") and (image := meta("og:image")):
+        rec["image_url"] = page.urljoin(image)
+    if not rec.get("description"):
+        rec["description"] = meta("og:description") or meta("description")
+
+
+def enrich_from_detail(rec: dict[str, str], venue: dict[str, Any], fetcher: "Fetcher", ex: Extractor) -> None:
+    page = fetcher.fetch(rec["event_link"], venue)
+    spec = venue["detail"]
+    if isinstance(spec, dict):
+        for field, field_spec in spec.items():
+            for i, alt in enumerate(parse_spec(field_spec)):
+                if not alt["css"]:
+                    continue
+                nodes = ex.select_on_page(page, alt["css"], f"{ex.key}::detail::{field}::{i}")
+                value, machine = values_from_nodes(nodes, field, alt)
+                if value:
+                    rec[field] = value
+                    if machine:
+                        rec["_dt"] = machine
+                    break
+    fill_from_page_meta(rec, page)
+
+
+def finalize(rec: dict[str, str], venue_name: str) -> dict[str, Any]:
+    title = rec.get("title", "")
+    date_raw, machine, time_raw = rec.get("date", ""), rec.get("_dt", ""), rec.get("time", "")
+    hit = find_time(time_raw)
+    # From an ISO date like "2026-11-11T00:00:00" only take a real time: time_from_iso skips the 00:00 placeholder
+    time_from_date = time_from_iso(date_raw) if RE_ISO_TIME.search(date_raw) else (find_time(date_raw) or (None,))[0]
+    return {
+        "venue_name": venue_name,
+        "title": strip_status(title) or None,
+        "description": rec.get("description") or None,
+        "image_url": unwrap_image_service(rec.get("image_url", "")) or None,
+        "event_link": rec.get("event_link") or None,
+        "date": parse_date(machine) or parse_date(date_raw),
+        "time": (hit[0] if hit else None) or time_from_iso(machine) or time_from_date,
+        "status": detect_status(rec.get("status"), title),
+        "genre": rec.get("genre") or None,
+    }
+
+
+# ============================================================================
+# Fetching
+# ============================================================================
+
+
+class Fetcher:
+    """Shares one HTTP session and one stealth browser across all venues; each starts only when needed."""
+
+    def __init__(self, stack: ExitStack, show_browser: bool = False):
+        self.stack = stack
+        self.show_browser = show_browser
+        self._http: FetcherSession | None = None
+        self._browser: StealthySession | None = None
+        self._last_request = 0.0
+
+    def fetch(self, url: str, venue: dict[str, Any]) -> Selector:
+        if (wait := REQUEST_DELAY - (time.monotonic() - self._last_request)) > 0:
+            time.sleep(wait)
+        selector_config = {
+            "adaptive": True,
+            "storage_args": {"storage_file": str(STORAGE_FILE), "url": venue["url"]},
+        }
+        options = venue.get("fetch_options") or {}
+        try:
+            if venue.get("javascript"):
+                if self._browser is None:
+                    self._browser = self.stack.enter_context(StealthySession(headless=not self.show_browser))
+                page = self._browser.fetch(url, **{"network_idle": True, "selector_config": selector_config, **options})
+            else:
+                if self._http is None:
+                    self._http = self.stack.enter_context(
+                        FetcherSession(impersonate="chrome", stealthy_headers=True, timeout=30, retries=3)
+                    )
+                page = self._http.get(url, selector_config=selector_config, **options)
+        finally:
+            self._last_request = time.monotonic()
+        if page.status >= 400:
+            raise RuntimeError(f"HTTP {page.status} for {url}")
+        return page
+
+
+# ============================================================================
+# Log output
+# ============================================================================
+
+STYLES = {"bold": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33"}
+_use_color = False  # set in setup_logging: only in a terminal, not in cron logs or with NO_COLOR
+
+
+def paint(text: str, *styles: str) -> str:
+    if not _use_color or not styles:
+        return text
+    return f"\033[{';'.join(STYLES[s] for s in styles)}m{text}\033[0m"
+
+
+class LogFormatter(logging.Formatter):
+    """Plain lines for normal messages, ⚠ for warnings, ✗ for errors; with --debug also a timestamp."""
+
+    def __init__(self, debug: bool):
+        super().__init__()
+        self.debug = debug
+
+    def format(self, record: logging.LogRecord) -> str:
+        message = record.getMessage()
+        if record.exc_info:
+            message += "\n" + self.formatException(record.exc_info)
+        if record.levelno >= logging.ERROR:
+            message = paint(f"  ✗ {message}", "red")
+        elif record.levelno >= logging.WARNING:
+            message = paint(f"  ⚠ {message}", "yellow")
+        if self.debug:
+            message = f"{paint(time.strftime('%H:%M:%S', time.localtime(record.created)), 'dim')} {message}"
+        return message
+
+
+def setup_logging(debug: bool) -> None:
+    global _use_color
+    _use_color = sys.stderr.isatty() and not os.environ.get("NO_COLOR")
+    handler = logging.StreamHandler()
+    handler.setFormatter(LogFormatter(debug))
+    logging.basicConfig(level=logging.DEBUG if debug else logging.INFO, handlers=[handler])
+    scrapling_log = logging.getLogger("scrapling")
+    scrapling_log.handlers.clear()  # Scrapling's messages in the same format instead of twice
+    scrapling_log.setLevel(logging.DEBUG if debug else logging.WARNING)  # "Fetched (200) …" only with --debug
+
+
+def plural(count: int, word: str) -> str:
+    return f"{count} {word}{'' if count == 1 else 's'}"
+
+
+def log_detail(label: str, value: str) -> None:
+    log.info("    %s %s", paint(f"{label:<8}", "dim"), value)
+
+
+def log_venue_result(venue: dict[str, Any], events: list[dict], info: ScrapeInfo, seconds: float) -> None:
+    """One result line per venue plus details: missing fields, detected selector."""
+    parts = [info.method, "browser" if venue.get("javascript") else "", plural(info.pages, "page")]
+    if info.detail_pages:
+        failed = f" ({info.detail_errors} failed)" if info.detail_errors else ""
+        parts.append(plural(info.detail_pages, "detail page") + failed)
+    parts.append(f"{seconds:.1f} s")
+    mark = paint("✓", "green") if events else paint("✗", "red")
+    log.info("  %s %s  %s", mark, paint(plural(len(events), "event"), "bold"), paint(" · ".join(p for p in parts if p), "dim"))
+    if not events:
+        return
+    missing = [f"{f} ({n})" for f in FIELDS if f != "status" and (n := sum(1 for e in events if not e[f]))]
+    log_detail("missing", ", ".join(missing) if missing else "none")
+    if info.untitled:
+        log_detail("skipped", f"{plural(info.untitled, 'block')} without a title")
+    if info.hint:
+        log_detail("detected", f'event = "{info.hint}"')
+
+
+def log_summary(results: list[tuple[str, int | None, float]], seconds: float) -> None:
+    """Table of all venues (if more than one), then totals."""
+    log.info("")
+    log.info(paint("─" * 60, "dim"))
+    if len(results) > 1:
+        width = max(len(name) for name, _, _ in results)
+        for name, count, venue_seconds in results:
+            mark = paint("✓", "green") if count else paint("✗", "red")
+            text = "failed" if count is None else plural(count, "event")
+            log.info("%s %s  %s  %s", mark, name.ljust(width), f"{text:>10}", paint(f"{venue_seconds:5.1f} s", "dim"))
+        log.info("")
+    new = sum(count or 0 for _, count, _ in results)
+    succeeded = sum(1 for _, count, _ in results if count is not None)
+    venues = plural(succeeded, "venue") if succeeded == len(results) else f"{succeeded} of {plural(len(results), 'venue')}"
+    log.info("%s from %s in %.1f s", paint(plural(new, "event"), "bold"), venues, seconds)
+
+
+# ============================================================================
+# Main flow
+# ============================================================================
+
+
+def scrape_venue(venue: dict[str, Any], fetcher: Fetcher, info: ScrapeInfo) -> list[dict[str, Any]]:
+    ex = Extractor(venue)
+    records: list[dict[str, str]] = []
+    url, seen = venue["url"], set()
+    while url and url not in seen and len(seen) < venue.get("max_pages", DEFAULT_MAX_PAGES):
+        seen.add(url)
+        page = fetcher.fetch(url, venue)
+        info.pages += 1
+        records += extract_listing(page, venue, ex, info)
+        url = ""
+        if venue.get("next_page") and (nxt := page.css(venue["next_page"])):
+            url = link_url(nxt[0])
+
+    if venue.get("detail"):
+        for rec in records:
+            if rec.get("event_link"):
+                info.detail_pages += 1
+                try:
+                    enrich_from_detail(rec, venue, fetcher, ex)
+                except Exception as exc:  # one broken detail page must not stop the rest
+                    info.detail_errors += 1
+                    log.warning("Detail page %s: %s", rec["event_link"], exc)
+
+    events, keys = [], set()
+    for rec in records:
+        event = finalize(rec, venue["name"])
+        if not event["title"]:
+            info.untitled += 1
+            continue
+        key = (event["event_link"], event["date"], event["title"])
+        if key not in keys:
+            keys.add(key)
+            events.append(event)
+    if info.untitled and not events:
+        log.warning("Found %s, but no title in any of them – add a 'title' selector.", plural(info.untitled, "event block"))
+    events.sort(key=lambda e: (e["date"] or "9999", e["time"] or ""))
+    return events
+
+
+def write_output(path: Path, new_events: list[dict], scraped: set[str], configured: list[str]) -> int:
+    """Replaces the events of the venues scraped successfully; data of failed or unselected venues is kept.
+
+    configured: names of all venues in the config file, in order. Events of venues no longer listed are dropped.
+    """
+    old: list[dict] = []
+    if path.exists():
+        try:
+            old = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError:
+            log.warning("%s is not valid JSON and will be overwritten.", path)
+    kept = [e for e in old if isinstance(e, dict) and e.get("venue_name") in configured and e["venue_name"] not in scraped]
+    order = {name: i for i, name in enumerate(configured)}
+    events = sorted(kept + new_events, key=lambda e: (order[e["venue_name"]], e["date"] or "9999", e["time"] or ""))
+    path.write_text(json.dumps(events, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return len(events)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Scrape concert listings from venue websites (Scrapling, no AI).")
+    parser.add_argument("-v", "--venue", action="append", help="only venues whose name contains this text (repeatable)")
+    parser.add_argument("-c", "--config", type=Path, default=CONFIG_FILE, help=f"venue list (default: {CONFIG_FILE.name})")
+    parser.add_argument("-o", "--output", type=Path, default=OUTPUT_FILE, help=f"JSON file (default: {OUTPUT_FILE.name})")
+    parser.add_argument("--list", action="store_true", help="show the configured venues")
+    parser.add_argument("--show-browser", action="store_true", help="show the browser for JavaScript pages")
+    parser.add_argument("--debug", action="store_true", help="verbose logging")
+    args = parser.parse_args()
+
+    setup_logging(args.debug)
+    try:
+        configured = load_venues(args.config)
+    except (OSError, ValueError) as exc:  # also covers TOML syntax errors (with line number)
+        log.error("Cannot read %s: %s", args.config, exc)
+        return 1
+    if not configured:
+        log.error("No venues in %s", args.config)
+        return 1
+    if args.list:
+        for v in configured:
+            print(f"{v['name']:<30} {'JS ' if v.get('javascript') else '   '} {v['url']}")
+        return 0
+
+    venues = [v for v in configured if not args.venue or any(f.lower() in v["name"].lower() for f in args.venue)]
+    if not venues:
+        log.error("No venue matches %s", args.venue)
+        return 1
+
+    count = plural(len(venues), "venue") if len(venues) == len(configured) else f"{len(venues)} of {len(configured)} venues"
+    log.info(paint(f"Venue Scraper · {time.strftime('%Y-%m-%d %H:%M')} · {count} from {args.config.name}", "bold"))
+
+    new_events: list[dict] = []
+    scraped: set[str] = set()
+    problems: list[str] = []
+    results: list[tuple[str, int | None, float]] = []  # (venue, number of events or None if failed, seconds)
+    run_start = time.monotonic()
+    with ExitStack() as stack:
+        fetcher = Fetcher(stack, show_browser=args.show_browser)
+        for venue in venues:
+            log.info("")
+            log.info("%s  %s", paint(venue["name"], "bold"), paint(venue["url"], "dim"))
+            info, start = ScrapeInfo(), time.monotonic()
+            try:
+                events = scrape_venue(venue, fetcher, info)
+            except Exception as exc:
+                seconds = time.monotonic() - start
+                log.error("failed after %.1f s: %s", seconds, exc)
+                log_detail("kept", "the previous events of this venue")
+                problems.append(venue["name"])
+                results.append((venue["name"], None, seconds))
+                continue
+            seconds = time.monotonic() - start
+            log_venue_result(venue, events, info, seconds)
+            scraped.add(venue["name"])
+            new_events += events
+            results.append((venue["name"], len(events), seconds))
+            if not events:
+                problems.append(venue["name"])
+
+    write_output(args.output, new_events, scraped, [v["name"] for v in configured])
+    log_summary(results, time.monotonic() - run_start)
+    if problems:
+        log.warning("No results or failed: %s", ", ".join(problems))
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
