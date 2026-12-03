@@ -33,6 +33,43 @@ STORAGE_FILE = BASE_DIR / "adaptive_storage.db"  # element fingerprints for Scra
 REQUEST_DELAY = 0.5  # seconds to wait between two requests
 DEFAULT_MAX_PAGES = 5
 
+# ENV shit
+
+ENV_FILE = BASE_DIR / ".env"  # sits next to the script, wherever you start it from
+
+
+def load_env_file(path: Path = ENV_FILE) -> bool:
+    """Reads KEY=VALUE lines from a .env file into os.environ – like python-dotenv, but without the dependency.
+
+    Real environment variables win (os.environ.setdefault), so `export SUPABASE_KEY=…` still overrides the file.
+    Handles `export KEY=…`, quoted values, Windows line endings, a UTF-8 BOM and trailing `# comments`.
+    """
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        if not sep or not key.isidentifier():
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]  # "…" / '…' – keeps # inside the quotes
+        else:
+            value = re.split(r"\s+#", value, maxsplit=1)[0].rstrip()  # unquoted: drop a trailing comment
+        os.environ.setdefault(key, value)
+    return True
+
+
+ENV_FILE_FOUND = load_env_file()
+
+
 # Order matters: if both appear in the text, "cancelled" wins
 STATUS_KEYWORDS = {
     "cancelled": ("abgesagt", "fällt aus", "entfällt", "cancelled", "canceled", "annulé", "annullato"),
@@ -41,6 +78,15 @@ STATUS_KEYWORDS = {
 
 FIELDS = ("title", "description", "image_url", "event_link", "date", "time", "status", "genre")
 JOINED_FIELDS = {"description": "\n\n", "genre": ", "}  # join all matches instead of taking only the first
+
+# --- Supabase -------------------------------------------------------------
+SUPABASE_TABLE = "eventstwo"  # table the events are also written to
+SUPABASE_COLUMNS = ("venue_name", *FIELDS)  # must match the table's columns
+SUPABASE_BATCH_SIZE = 500  # rows per insert request
+SUPABASE_URL_ENV = "SUPABASE_URL"
+# the key is read from the first of these that is set; the service_role key bypasses RLS
+SUPABASE_KEY_ENVS = ("SUPABASE_KEY", "SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_SECRET_KEY", "SUPABASE_ANON_KEY")
+
 
 VENUE_OPTIONS = ("name", "url", "selectors", "javascript", "detail", "fetch_options", "next_page", "max_pages")
 SPEC_OPTIONS = ("css", "attr", "regex")  # keys of a selector written as { css = …, regex = … }
@@ -1077,6 +1123,72 @@ def write_output(path: Path, new_events: list[dict], scraped: set[str], configur
     path.write_text(json.dumps(events, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return len(events)
 
+# ============================================================================
+# Supabase
+# ============================================================================
+
+
+def supabase_credentials() -> tuple[str, str] | None:
+    """SUPABASE_URL and a key from the environment; None if one of them is missing."""
+    url = (os.environ.get(SUPABASE_URL_ENV) or "").strip()
+    key = next((value.strip() for name in SUPABASE_KEY_ENVS if (value := os.environ.get(name, "")).strip()), "")
+    if not url or not key:
+        return None
+    return url, key
+
+
+def to_row(event: dict[str, Any]) -> dict[str, Any]:
+    """Event dict → row of the eventstwo table (empty strings become NULL)."""
+    row: dict[str, Any] = {}
+    for column in SUPABASE_COLUMNS:
+        value = event.get(column)
+        row[column] = (value.strip() or None) if isinstance(value, str) else value
+    return row
+
+
+def write_supabase(events: list[dict[str, Any]], scraped: set[str]) -> tuple[int, list[str]]:
+    """Replaces the rows of every successfully scraped venue – the same rule as write_output():
+    events of failed or unselected venues stay untouched. Returns (rows written, venues that failed).
+
+    Configure with SUPABASE_URL and SUPABASE_KEY (service_role key), e.g.:
+        export SUPABASE_URL="https://xyzcompany.supabase.co"
+        export SUPABASE_KEY="eyJhbGciOi..."
+    """
+    credentials = supabase_credentials()
+    if credentials is None:
+        source = f"read {ENV_FILE.name}" if ENV_FILE_FOUND else f"no {ENV_FILE.name} next to the script and no environment variables"
+        log.warning("SUPABASE_URL / SUPABASE_KEY not set (%s) – skipping Supabase, only writing %s.", source, OUTPUT_FILE.name)
+        return 0, []
+    try:
+        from supabase import create_client
+    except ImportError:
+        log.warning("supabase-py is not installed (pip install supabase) – skipping Supabase.")
+        return 0, []
+
+    client = create_client(*credentials)
+    rows_by_venue: dict[str, list[dict[str, Any]]] = {}
+    for event in events:
+        rows_by_venue.setdefault(event["venue_name"], []).append(to_row(event))
+
+    written, failed = 0, []
+    for venue_name in sorted(scraped):
+        rows = rows_by_venue.get(venue_name, [])
+        try:
+            # delete + insert replaces the venue's events as a block, exactly like in the JSON file
+            client.table(SUPABASE_TABLE).delete().eq("venue_name", venue_name).execute()
+            for start in range(0, len(rows), SUPABASE_BATCH_SIZE):
+                client.table(SUPABASE_TABLE).insert(rows[start : start + SUPABASE_BATCH_SIZE]).execute()
+        except Exception as exc:  # a table/network error must not abort the whole run
+            log.warning("Supabase: %s – %s", venue_name, exc)
+            failed.append(venue_name)
+            continue
+        written += len(rows)
+
+    suffix = f" ({plural(len(failed), 'venue')} failed)" if failed else ""
+    log.info("  %s %s written to Supabase table %r%s", paint("✓", "green"), plural(written, "event"), SUPABASE_TABLE, suffix)
+    return written, failed
+
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Scrape concert listings from venue websites (Scrapling, no AI).")
@@ -1086,6 +1198,7 @@ def main() -> int:
     parser.add_argument("--list", action="store_true", help="show the configured venues")
     parser.add_argument("--show-browser", action="store_true", help="show the browser for JavaScript pages")
     parser.add_argument("--debug", action="store_true", help="verbose logging")
+    parser.add_argument("--no-supabase", action="store_true", help="only write the JSON file, skip the Supabase upload")
     args = parser.parse_args()
 
     setup_logging(args.debug)
@@ -1139,6 +1252,8 @@ def main() -> int:
                 problems.append(venue["name"])
 
     write_output(args.output, new_events, scraped, [v["name"] for v in configured])
+    if not args.no_supabase:
+        write_supabase(new_events, scraped)
     log_summary(results, time.monotonic() - run_start)
     if problems:
         log.warning("No results or failed: %s", ", ".join(problems))
