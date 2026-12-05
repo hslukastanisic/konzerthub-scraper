@@ -9,6 +9,10 @@ import re
 import sys
 import time
 import tomllib
+import hashlib
+import unicodedata
+import io
+from datetime import datetime, timezone
 from collections import Counter
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -81,11 +85,23 @@ JOINED_FIELDS = {"description": "\n\n", "genre": ", "}  # join all matches inste
 
 # --- Supabase -------------------------------------------------------------
 SUPABASE_TABLE = "eventstwo"  # table the events are also written to
-SUPABASE_COLUMNS = ("venue_name", *FIELDS)  # must match the table's columns
 SUPABASE_BATCH_SIZE = 500  # rows per insert request
 SUPABASE_URL_ENV = "SUPABASE_URL"
 # the key is read from the first of these that is set; the service_role key bypasses RLS
 SUPABASE_KEY_ENVS = ("SUPABASE_KEY", "SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_SECRET_KEY", "SUPABASE_ANON_KEY")
+FINGERPRINT_FIELDS = ("venue_name", "title", "date")  # what identifies "the same event" across runs
+SUPABASE_COLUMNS = ("venue_name", *FIELDS, "image_variants", "image_width", "image_height")
+
+# --- Images (Cloudflare R2) -------------------------------------------------
+IMAGE_WIDTHS = (400, 800, 1600)     # WebP variants; never upscaled
+IMAGE_DEFAULT_WIDTH = 800           # the variant stored in eventstwo.image_url
+IMAGE_WEBP_QUALITY = 82
+IMAGE_MAX_BYTES = 15 * 1024 * 1024  # skip source images bigger than this
+IMAGE_MAX_PIXELS = 50_000_000       # decompression-bomb guard
+IMAGE_TIMEOUT = 20.0
+IMAGE_DELAY = 0.25                  # polite pause between two downloads
+IMAGE_PREFIX = "events"             # key layout: events/<sha256>/<width>.webp
+
 
 
 VENUE_OPTIONS = ("name", "url", "selectors", "javascript", "detail", "fetch_options", "next_page", "max_pages")
@@ -1145,48 +1161,259 @@ def to_row(event: dict[str, Any]) -> dict[str, Any]:
         row[column] = (value.strip() or None) if isinstance(value, str) else value
     return row
 
+def normalize_key_part(value: Any) -> str:
+    """Case-, accent-, punctuation- and whitespace-insensitive form of one fingerprint component."""
+    if value is None:
+        return ""
+    text = unicodedata.normalize("NFKD", str(value))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))  # Á -> A, é -> e
+    text = text.casefold()
+    text = "".join(ch if ch.isalnum() else " " for ch in text)  # keeps þ, ð, æ, ø, 漢字
+    return " ".join(text.split())
 
-def write_supabase(events: list[dict[str, Any]], scraped: set[str]) -> tuple[int, list[str]]:
-    """Replaces the rows of every successfully scraped venue – the same rule as write_output():
-    events of failed or unselected venues stay untouched. Returns (rows written, venues that failed).
 
-    Configure with SUPABASE_URL and SUPABASE_KEY (service_role key), e.g.:
-        export SUPABASE_URL="https://xyzcompany.supabase.co"
-        export SUPABASE_KEY="eyJhbGciOi..."
+def event_fingerprint(event: dict[str, Any]) -> str:
+    """Stable sha256 of venue + title + date. Same event next run -> same fingerprint -> same row id."""
+    raw = "\x1f".join(normalize_key_part(event.get(f)) for f in FINGERPRINT_FIELDS)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def write_supabase(events: list[dict[str, Any]], scraped: set[str]) -> tuple[int, int, list[str]]:
+    """Upserts the events of every successfully scraped venue, keyed by fingerprint.
+
+    Existing events keep their id and get their mutable columns refreshed; events that vanished from a
+    successfully scraped venue are flagged is_active = false instead of being deleted (so favourites survive).
+    Returns (rows upserted, rows deactivated, venues that failed).
+
+    Configure with SUPABASE_URL and SUPABASE_KEY (service_role key), e.g. in .env next to the script.
     """
     credentials = supabase_credentials()
     if credentials is None:
         source = f"read {ENV_FILE.name}" if ENV_FILE_FOUND else f"no {ENV_FILE.name} next to the script and no environment variables"
         log.warning("SUPABASE_URL / SUPABASE_KEY not set (%s) – skipping Supabase, only writing %s.", source, OUTPUT_FILE.name)
-        return 0, []
+        return 0, 0, []
     try:
         from supabase import create_client
     except ImportError:
         log.warning("supabase-py is not installed (pip install supabase) – skipping Supabase.")
-        return 0, []
+        return 0, 0, []
 
     client = create_client(*credentials)
-    rows_by_venue: dict[str, list[dict[str, Any]]] = {}
-    for event in events:
-        rows_by_venue.setdefault(event["venue_name"], []).append(to_row(event))
+    run_ts = datetime.now(timezone.utc).isoformat()
 
-    written, failed = 0, []
+    # Group by venue and dedupe by fingerprint: two rows with the same fingerprint in one INSERT would
+    # make Postgres fail with "ON CONFLICT DO UPDATE command cannot affect row a second time".
+    rows_by_venue: dict[str, dict[str, dict[str, Any]]] = {}
+    merged = 0
+    for event in events:
+        row = to_row(event)
+        row["fingerprint"] = event_fingerprint(event)
+        row["last_seen_at"] = run_ts
+        row["is_active"] = True
+        venue_rows = rows_by_venue.setdefault(event["venue_name"], {})
+        if row["fingerprint"] in venue_rows:
+            merged += 1
+        venue_rows[row["fingerprint"]] = row  # last occurrence wins
+    if merged:
+        log.info("  %s %s with identical venue/title/date merged before the Supabase upload",
+                 paint("i", "cyan"), plural(merged, "duplicate event"))
+
+    upserted = deactivated = 0
+    failed: list[str] = []
     for venue_name in sorted(scraped):
-        rows = rows_by_venue.get(venue_name, [])
+        rows = list(rows_by_venue.get(venue_name, {}).values())
         try:
-            # delete + insert replaces the venue's events as a block, exactly like in the JSON file
-            client.table(SUPABASE_TABLE).delete().eq("venue_name", venue_name).execute()
             for start in range(0, len(rows), SUPABASE_BATCH_SIZE):
-                client.table(SUPABASE_TABLE).insert(rows[start : start + SUPABASE_BATCH_SIZE]).execute()
+                batch = rows[start : start + SUPABASE_BATCH_SIZE]
+                # resolution=merge-duplicates: matching fingerprint -> UPDATE (id untouched),
+                # otherwise INSERT. No delete, so ids stay stable.
+                (client.table(SUPABASE_TABLE)
+                       .upsert(batch, on_conflict="fingerprint", returning="minimal")
+                       .execute())
+
+            # Everything of this venue not touched by the upsert above is no longer on the site.
+            response = (client.table(SUPABASE_TABLE)
+                              .update({"is_active": False}, count="exact")
+                              .eq("venue_name", venue_name)
+                              .lt("last_seen_at", run_ts)
+                              .execute())
+            upserted += len(rows)
+            deactivated += getattr(response, "count", None) or 0
         except Exception as exc:  # a table/network error must not abort the whole run
             log.warning("Supabase: %s – %s", venue_name, exc)
             failed.append(venue_name)
-            continue
-        written += len(rows)
 
-    suffix = f" ({plural(len(failed), 'venue')} failed)" if failed else ""
-    log.info("  %s %s written to Supabase table %r%s", paint("✓", "green"), plural(written, "event"), SUPABASE_TABLE, suffix)
-    return written, failed
+    log.info("  %s %s upserted, %s deactivated in Supabase table %r%s",
+             paint("✓", "green"), plural(upserted, "event"), deactivated, SUPABASE_TABLE,
+             f" ({plural(len(failed), 'venue')} failed)" if failed else "")
+    return upserted, deactivated, failed
+
+# ============================================================================
+# Images (Cloudflare R2)
+# ============================================================================
+
+
+def r2_config() -> tuple[Any, str, str] | None:
+    """(boto3 client, bucket, public base URL) – or None if not configured / boto3 missing."""
+    bucket = (os.environ.get("R2_BUCKET") or "").strip()
+    public = (os.environ.get("R2_PUBLIC_URL") or "").strip().rstrip("/")
+    endpoint = (os.environ.get("R2_ENDPOINT") or "").strip()
+    if not endpoint and (account := (os.environ.get("R2_ACCOUNT_ID") or "").strip()):
+        endpoint = f"https://{account}.r2.cloudflarestorage.com"
+    access = (os.environ.get("R2_ACCESS_KEY_ID") or "").strip()
+    secret = (os.environ.get("R2_SECRET_ACCESS_KEY") or "").strip()
+    if not all((bucket, public, endpoint, access, secret)):
+        return None
+    try:
+        import boto3
+        from botocore.config import Config
+    except ImportError:
+        log.warning("boto3 is not installed (pip install boto3) – image URLs stay as scraped.")
+        return None
+    client = boto3.client(
+        "s3",
+        endpoint_url=endpoint,
+        aws_access_key_id=access,
+        aws_secret_access_key=secret,
+        region_name="auto",
+        config=Config(signature_version="s3v4", retries={"max_attempts": 3, "mode": "standard"}),
+    )
+    return client, bucket, public
+
+
+def webp_variants(raw: bytes) -> tuple[dict[int, bytes], int, int] | None:
+    """{width: WebP bytes}, source width, source height – None if the bytes aren't a usable image."""
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        log.warning("Pillow is not installed (pip install pillow) – image URLs stay as scraped.")
+        return None
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            if img.width * img.height > IMAGE_MAX_PIXELS:
+                return None
+            img = ImageOps.exif_transpose(img)  # rotate correctly before the EXIF block is dropped
+            width, height = img.width, img.height
+            rgb = img.convert("RGB")  # CMYK / palette / RGBA → RGB, no alpha in WebP here
+            blobs: dict[int, bytes] = {}
+            for target in sorted({min(w, width) for w in IMAGE_WIDTHS}):
+                if target == width:
+                    resized = rgb
+                else:
+                    resized = rgb.resize((target, max(1, round(height * target / width))), Image.LANCZOS)
+                buffer = io.BytesIO()
+                resized.save(buffer, "WEBP", quality=IMAGE_WEBP_QUALITY, method=6)
+                blobs[target] = buffer.getvalue()
+            return blobs, width, height
+    except Exception:  # unknown format, truncated download, …
+        return None
+
+
+def r2_object_exists(client: Any, bucket: str, key: str) -> bool:
+    from botocore.exceptions import ClientError
+
+    try:
+        client.head_object(Bucket=bucket, Key=key)
+        return True
+    except ClientError as exc:
+        if str(exc.response.get("Error", {}).get("Code", "")) in {"404", "NoSuchKey", "NotFound"}:
+            return False
+        raise
+
+
+def store_image(client: Any, bucket: str, public: str, raw: bytes) -> tuple[dict[str, Any], int] | None:
+    """Uploads the missing variants; returns (columns for the event row, number of objects written)."""
+    variants = webp_variants(raw)
+    if variants is None:
+        return None
+    blobs, width, height = variants
+    folder = f"{IMAGE_PREFIX}/{hashlib.sha256(raw).hexdigest()[:16]}"
+    urls: dict[int, str] = {}
+    written = 0
+    for target, data in blobs.items():
+        key = f"{folder}/{target}.webp"
+        if not r2_object_exists(client, bucket, key):
+            client.put_object(
+                Bucket=bucket,
+                Key=key,
+                Body=data,
+                ContentType="image/webp",
+                # keys are content-addressed, so the bytes at a URL can never change
+                CacheControl="public, max-age=31536000, immutable",
+            )
+            written += 1
+        urls[target] = f"{public}/{key}"
+    row = {
+        "image_url": urls.get(IMAGE_DEFAULT_WIDTH) or urls[max(urls)],
+        "image_variants": {str(w): u for w, u in sorted(urls.items())},
+        "image_width": width,
+        "image_height": height,
+    }
+    return row, written
+
+
+def download_image(http: Any, url: str) -> bytes | None:
+    try:
+        with http.stream("GET", url) as response:
+            response.raise_for_status()
+            if not (response.headers.get("content-type") or "").lower().startswith("image/"):
+                return None
+            raw = bytearray()
+            for chunk in response.iter_bytes():
+                raw += chunk
+                if len(raw) > IMAGE_MAX_BYTES:
+                    return None
+            return bytes(raw)
+    except Exception as exc:
+        log.debug("image %s: %s", url, exc)
+        return None
+
+
+def store_images(events: list[dict[str, Any]]) -> None:
+    """Downloads each poster, uploads WebP variants to R2 and rewrites image_url to the R2 URL.
+
+    Failures are non-fatal: the event keeps the URL the venue serves, so nothing breaks.
+    """
+    config = r2_config()
+    if config is None:
+        log.warning("R2_* not set – image URLs stay as scraped.")
+        return
+    try:
+        import httpx
+    except ImportError:
+        log.warning("httpx is not installed – image URLs stay as scraped.")
+        return
+
+    client, bucket, public = config
+    cache: dict[str, tuple[dict[str, Any], int] | None] = {}
+    uploaded = reused = failed = 0
+    with httpx.Client(
+        follow_redirects=True,
+        timeout=IMAGE_TIMEOUT,
+        headers={"User-Agent": "venue-scraper/1.0 (event listing aggregator)"},
+    ) as http:
+        for event in events:
+            source = event.get("image_url")
+            # skip nothing-to-do, non-HTTP and vector images (no raster resize for SVG)
+            if not source or not source.startswith(("http://", "https://")) or source.lower().endswith(".svg"):
+                continue
+            if source not in cache:
+                raw = download_image(http, source)
+                cache[source] = store_image(client, bucket, public, raw) if raw else None
+                time.sleep(IMAGE_DELAY)
+            stored = cache[source]
+            if stored is None:
+                failed += 1
+                continue
+            row, written = stored
+            event.update(row)
+            uploaded += 1 if written else 0
+            reused += 0 if written else 1
+
+    log.info(
+        "  %s %s stored in R2 (%s already there, %s failed)",
+        paint("✓", "green"), plural(uploaded + reused, "image"), reused, failed,
+    )
 
 
 
@@ -1199,6 +1426,7 @@ def main() -> int:
     parser.add_argument("--show-browser", action="store_true", help="show the browser for JavaScript pages")
     parser.add_argument("--debug", action="store_true", help="verbose logging")
     parser.add_argument("--no-supabase", action="store_true", help="only write the JSON file, skip the Supabase upload")
+    parser.add_argument("--no-images", action="store_true", help="keep the venue image URLs, don't upload to R2")
     args = parser.parse_args()
 
     setup_logging(args.debug)
@@ -1251,6 +1479,8 @@ def main() -> int:
             if not events:
                 problems.append(venue["name"])
 
+    if not args.no_images:
+        store_images(new_events)
     write_output(args.output, new_events, scraped, [v["name"] for v in configured])
     if not args.no_supabase:
         write_supabase(new_events, scraped)
