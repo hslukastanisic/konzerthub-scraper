@@ -84,7 +84,7 @@ FIELDS = ("title", "description", "image_url", "event_link", "date", "time", "st
 JOINED_FIELDS = {"description": "\n\n", "genre": ", "}  # join all matches instead of taking only the first
 
 # --- Supabase -------------------------------------------------------------
-SUPABASE_TABLE = "eventstwo"  # table the events are also written to
+SUPABASE_TABLE = "music_events"  # table the events are also written to
 SUPABASE_BATCH_SIZE = 500  # rows per insert request
 SUPABASE_URL_ENV = "SUPABASE_URL"
 # the key is read from the first of these that is set; the service_role key bypasses RLS

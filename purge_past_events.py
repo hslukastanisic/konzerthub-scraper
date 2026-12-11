@@ -342,7 +342,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="refuse to delete more than this many events in one run")
     parser.add_argument("--tz", default=os.environ.get("PURGE_TZ", "Atlantic/Reykjavik"),
                         help="timezone the event dates are in")
-    parser.add_argument("--table", default=os.environ.get("SUPABASE_TABLE", "eventstwo"))
+    parser.add_argument("--table", default=os.environ.get("SUPABASE_TABLE", "music_events"))
     parser.add_argument("--env-file", type=Path, default=None, help="extra .env file to load")
     parser.add_argument("--dry-run", action="store_true", help="list what would be deleted, change nothing")
     parser.add_argument("--yes", "-y", action="store_true", help="skip the confirmation prompt")
