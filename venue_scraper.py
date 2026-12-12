@@ -105,7 +105,7 @@ IMAGE_PREFIX = "events"             # key layout: events/<sha256>/<width>.webp
 
 
 VENUE_OPTIONS = ("name", "url", "selectors", "javascript", "detail", "fetch_options", "next_page", "max_pages", "images")
-SPEC_OPTIONS = ("css", "attr", "regex")  # keys of a selector written as { css = …, regex = … }
+SPEC_OPTIONS = ("css", "attr", "regex", "join")  # keys of a selector written as { css = …, regex = …, join = … }
 
 # image_url is the only field a venue can switch off (images = false)
 NO_IMAGE_FIELDS = tuple(f for f in FIELDS if f != "image_url")
@@ -448,7 +448,8 @@ def parse_spec(spec: Any) -> list[dict[str, Any]]:
         css, attr, text = item.get("css", "").strip(), item.get("attr"), False
         if m := RE_PSEUDO.search(css):
             css, attr, text = css[: m.start()].strip(), m.group(1), m.group(1) is None
-        alternatives.append({"css": css, "attr": attr, "text": text, "regex": item.get("regex")})
+        alternatives.append({"css": css, "attr": attr, "text": text,
+                        "regex": item.get("regex"), "join": item.get("join")})
     return alternatives
 
 
@@ -482,7 +483,7 @@ def apply_regex(value: str, regex: str | None) -> str:
 
 
 def values_from_nodes(nodes: list[Selector], field: str, alt: dict[str, Any]) -> tuple[str, str]:
-    """Matches → (value, machine-readable date). For description/genre all matches are joined."""
+    """Matches → (value, machine-readable date). All matches are joined if the field or the selector says so."""
     values = []
     for node in nodes:
         value = apply_regex(read_node(node, field, alt), alt["regex"])
@@ -491,7 +492,11 @@ def values_from_nodes(nodes: list[Selector], field: str, alt: dict[str, Any]) ->
     if not values:
         return "", ""
     machine = machine_datetime(nodes[0]) if field in ("date", "time") and not alt["attr"] else ""
-    value = JOINED_FIELDS[field].join(values) if field in JOINED_FIELDS else values[0]
+    separator = alt.get("join")
+    if separator is not None:
+        value = separator.join(values)          # join = " & " → "Headliner & Supporting Act"
+    else:
+        value = JOINED_FIELDS[field].join(values) if field in JOINED_FIELDS else values[0]
     return value, machine
 
 
