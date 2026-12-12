@@ -104,8 +104,11 @@ IMAGE_PREFIX = "events"             # key layout: events/<sha256>/<width>.webp
 
 
 
-VENUE_OPTIONS = ("name", "url", "selectors", "javascript", "detail", "fetch_options", "next_page", "max_pages")
+VENUE_OPTIONS = ("name", "url", "selectors", "javascript", "detail", "fetch_options", "next_page", "max_pages", "images")
 SPEC_OPTIONS = ("css", "attr", "regex")  # keys of a selector written as { css = …, regex = … }
+
+# image_url is the only field a venue can switch off (images = false)
+NO_IMAGE_FIELDS = tuple(f for f in FIELDS if f != "image_url")
 
 log = logging.getLogger("venue_scraper")
 
@@ -150,11 +153,23 @@ def load_venues(path: Path) -> list[dict[str, Any]]:
             raise ValueError(f"[{label}] the name is used twice")
         names.add(venue["name"])
         _warn_unknown(label, venue, VENUE_OPTIONS)
+        if not isinstance(venue.get("images", True), bool):
+            raise ValueError(f"[{label}] 'images' must be true or false")
         if "selectors" in venue:
             _check_fields(label, "selectors", venue["selectors"], ("event", *FIELDS))
         if isinstance(venue.get("detail"), dict):
             _check_fields(label, "detail", venue["detail"], FIELDS)
+        if venue.get("images") is False:
+            ignored = [s for s in ("selectors", "detail") if isinstance(venue.get(s), dict) and "image_url" in venue[s]]
+            if ignored:
+                log.warning("[%s] image_url selector in %s is ignored because images = false",
+                            label, " and ".join(ignored))
     return venues
+
+
+def wants_images(venue: dict[str, Any]) -> bool:
+    """False if the venue sets images = false – then no image is scraped, stored or uploaded."""
+    return venue.get("images", True) is not False
 
 
 # ============================================================================
@@ -835,10 +850,11 @@ class ScrapeInfo:
 
 
 def extract_from_containers(
-    page: Selector, containers: list[Selector], selectors: dict[str, Any], ex: Extractor
+    page: Selector, containers: list[Selector], selectors: dict[str, Any], ex: Extractor,
+    fields: tuple[str, ...] = FIELDS,
 ) -> list[dict]:
     records: list[dict[str, str]] = [{} for _ in containers]
-    for field in FIELDS:
+    for field in fields:
         if field not in selectors:
             continue
         for i, alt in enumerate(parse_spec(selectors[field])):
@@ -850,10 +866,10 @@ def extract_from_containers(
                         rec["_dt"] = machine
     event_paths: set[str] = set()
     for container, rec in zip(containers, records):
-        for field in FIELDS:
+        for field in fields:  # <- no guessing for a switched-off field
             if not rec.get(field):
                 guess_field(container, field, rec)
-        if not rec.get("date") and len(containers) > 1:  # date only in a day heading above the events?
+        if not rec.get("date") and len(containers) > 1:
             if not event_paths:
                 paths = [c.generate_full_css_selector.split(" > ") for c in containers]
                 event_paths = {" > ".join(p[:i]) for p in paths for i in range(1, len(p) + 1)}
@@ -865,22 +881,27 @@ def extract_from_containers(
 
 def extract_listing(page: Selector, venue: dict[str, Any], ex: Extractor, info: ScrapeInfo) -> list[dict]:
     selectors = venue.get("selectors") or {}
+    fields = FIELDS if wants_images(venue) else NO_IMAGE_FIELDS
     if "event" in selectors:
         info.method = "selectors"
         containers = ex.find_containers(page, selectors["event"])
         if not containers:
             log.warning("Event selector %r matches nothing (not even adaptively). %s", selectors["event"], why_no_events(page, venue))
-        return extract_from_containers(page, containers, selectors, ex)
+        return extract_from_containers(page, containers, selectors, ex, fields)
     if not selectors and (events := jsonld_events(page)):
         info.method = "schema.org data"
-        return [record_from_jsonld(ev, page) for ev in events]
+        records = [record_from_jsonld(ev, page) for ev in events]
+        if not wants_images(venue):
+            for rec in records:
+                rec["image_url"] = ""  # schema.org would bring its own image
+        return records
     info.method = "automatic + selectors" if selectors else "automatic"
     containers = guess_containers(page)
     if containers:
         info.hint = info.hint or css_hint(containers, page)
     else:
         log.warning("No events detected automatically. %s", why_no_events(page, venue))
-    return extract_from_containers(page, containers, selectors, ex)
+    return extract_from_containers(page, containers, selectors, ex, fields)
 
 
 def why_no_events(page: Selector, venue: dict[str, Any]) -> str:
@@ -895,17 +916,17 @@ def why_no_events(page: Selector, venue: dict[str, Any]) -> str:
     return "Even in the browser the page shows (almost) no dates – check the URL, or wait for the events with fetch_options.wait_selector."
 
 
-def fill_from_page_meta(rec: dict[str, str], page: Selector) -> None:
+def fill_from_page_meta(rec: dict[str, str], page: Selector, images: bool = True) -> None:
     """Fills empty fields from the JSON-LD or og: metadata of a detail page."""
     if events := jsonld_events(page):
         for field, value in record_from_jsonld(events[0], page).items():
-            if value and not rec.get(field):
+            if value and not rec.get(field) and (images or field != "image_url"):
                 rec[field] = value
     def meta(name: str) -> str:
         nodes = page.css(f"meta[property='{name}'], meta[name='{name}']")
         return next((value for n in nodes if (value := clean(n.attrib.get("content")))), "")
 
-    if not rec.get("image_url") and (image := meta("og:image")):
+    if images and not rec.get("image_url") and (image := meta("og:image")):
         rec["image_url"] = page.urljoin(image)
     if not rec.get("description"):
         rec["description"] = meta("og:description") or meta("description")
@@ -913,9 +934,12 @@ def fill_from_page_meta(rec: dict[str, str], page: Selector) -> None:
 
 def enrich_from_detail(rec: dict[str, str], venue: dict[str, Any], fetcher: "Fetcher", ex: Extractor) -> None:
     page = fetcher.fetch(rec["event_link"], venue)
+    images = wants_images(venue)
     spec = venue["detail"]
     if isinstance(spec, dict):
         for field, field_spec in spec.items():
+            if field == "image_url" and not images:
+                continue
             for i, alt in enumerate(parse_spec(field_spec)):
                 if not alt["css"]:
                     continue
@@ -926,7 +950,7 @@ def enrich_from_detail(rec: dict[str, str], venue: dict[str, Any], fetcher: "Fet
                     if machine:
                         rec["_dt"] = machine
                     break
-    fill_from_page_meta(rec, page)
+    fill_from_page_meta(rec, page, images)
 
 
 def finalize(rec: dict[str, str], venue_name: str) -> dict[str, Any]:
@@ -1053,8 +1077,12 @@ def log_venue_result(venue: dict[str, Any], events: list[dict], info: ScrapeInfo
     log.info("  %s %s  %s", mark, paint(plural(len(events), "event"), "bold"), paint(" · ".join(p for p in parts if p), "dim"))
     if not events:
         return
-    missing = [f"{f} ({n})" for f in FIELDS if f != "status" and (n := sum(1 for e in events if not e[f]))]
+    tracked = FIELDS if wants_images(venue) else NO_IMAGE_FIELDS
+    missing = [f"{f} ({n})" for f in tracked if f != "status" and (n := sum(1 for e in events if not e[f]))]
     log_detail("missing", ", ".join(missing) if missing else "none")
+    if not wants_images(venue):
+        log_detail("images", "off (images = false)")
+
     if info.untitled:
         log_detail("skipped", f"{plural(info.untitled, 'block')} without a title")
     if info.hint:

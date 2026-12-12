@@ -161,16 +161,17 @@ The scraper checks the file at start. A misspelled option gives a warning with t
 
 ### All options
 
-| Option | Meaning |
-|---|---|
-| `name` | Name of the venue. Don't change it later, because the adaptive feature uses it as a key. |
-| `url` | Page with the event list |
-| `selectors` | CSS selectors per field (see below) |
-| `javascript` | `true` loads the page in a browser instead of a plain request |
-| `detail` | Selectors for each event's own page (via `event_link`), or `true` to only read its metadata |
-| `fetch_options` | Extra options for Scrapling, e.g. `wait_selector` or `proxy` (see [Using a proxy](#using-a-proxy)) |
-| `next_page` | Selector for the "next page" link, if the list has several pages |
-| `max_pages` | Maximum number of list pages (default: 5) |
+| Option          | Meaning                                                                                                                                                      |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `name`          | Name of the venue. Don't change it later, because the adaptive feature uses it as a key.                                                                     |
+| `url`           | Page with the event list                                                                                                                                     |
+| `selectors`     | CSS selectors per field (see below)                                                                                                                          |
+| `javascript`    | `true` loads the page in a browser instead of a plain request                                                                                                |
+| `detail`        | Selectors for each event's own page (via `event_link`), or `true` to only read its metadata                                                                  |
+| `fetch_options` | Extra options for Scrapling, e.g. `wait_selector` or `proxy` (see [Using a proxy](#using-a-proxy))                                                           |
+| `next_page`     | Selector for the "next page" link, if the list has several pages                                                                                             |
+| `max_pages`     | Maximum number of list pages (default: 5)                                                                                                                    |
+| `images`        | default is `true`, set `false` for venues without event artwork. Then image_url is never filled, and nothing is downloaded or uploaded to R2 for that venue. |
 
 ### Writing selectors
 
