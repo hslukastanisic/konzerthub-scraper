@@ -15,15 +15,16 @@ genre = { css = "div.text h2 + p", regex = '\s[–-]\s(.+)$' }
 
 # No selectors: everything is detected automatically
 [[venue]]
-name = "schuur"
+name = "Konzerthaus Schüür"
 url = "https://www.schuur.ch/programm"
 
 [[venue]]
 name = "cave12"
 url = "https://www.cave12.org/"
+images = false
 
 [[venue]]
-name = "kiff"
+name = "KIFF Aarau"
 url = "https://www.kiff.ch/programm?type=konzert"
 [venue.detail]
 description = "section.EventPage__MainContent div.block-type-text p"
@@ -31,7 +32,7 @@ genre = "section.EventPage__Tags button[data-filter-url*='f_genre'] .capsule"
 time = "section.EventPage__InfoBox dl"
 
 [[venue]]
-name = "dynamo"
+name = "Dynamo"
 url = "https://www.dynamo.ch/events-kurse?type=event&categories=20"
 javascript = true
 [venue.selectors]
@@ -40,6 +41,45 @@ title = "h3"
 [venue.detail]
 description = "section#beschreibung div.prose p"
 
+
 [[venue]]
-name = "bogenf"
+name = "Bogen F"
 url = "https://www.bogenf.ch/konzerte"
+[venue.selectors]
+event = ".upcoming-list-item a"
+[venue.selectors.title]
+css = ".headline-wrapper .headlines, .support-wrapper .supporting-act"
+join = " | "
+regex = '^(?!& Support)(.+)$'
+[venue.detail]
+image_url = "img"
+description = ".band-content-desc .js-text p"
+
+
+[[venue]]
+name = "Bad Bonn"
+url = "https://club.badbonn.ch/"
+images = false
+[venue.selectors]
+event = "main a[data-date]"
+title = "h1"
+date = "::attr(data-date)"
+time = "::attr(data-time)"
+[venue.detail]
+description = ".text-black p"
+
+[[venue]]
+name = "Musikzentrum Sedel"
+url = "https://www.sedel.ch/club"
+[venue.selectors]
+event = "#block-views-block-programmvorschau-block-1 li"
+title = ".views-field-title a"
+date = "time::attr(datetime)"
+event_link = "h5 a::attr(href)"
+[venue.detail]
+image_url = ".field-media--field-media-image img"
+description = ".field-node--body .field-item p"
+genre = ".field-name-field-stil-taxo .field-item"
+
+
+
