@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 from urllib.parse import parse_qs, urljoin, urlparse
 
 from scrapling.fetchers import FetcherSession, StealthySession
@@ -83,6 +83,11 @@ STATUS_KEYWORDS = {
 FIELDS = ("title", "description", "image_url", "event_link", "date", "time", "status", "genre")
 JOINED_FIELDS = {"description": "\n\n", "genre": ", "}  # join all matches instead of taking only the first
 
+# genre is a JSON array (a list in Python); these values are not genres and are dropped
+IGNORED_GENRES = {"concert", "konzert", "konzert/show", "party", "hinweis", "festival"}
+RE_GENRE_LIST = re.compile(r"\s*[|,;·•]\s*")  # "Post-Hardcore | Indie | Punk"
+RE_GENRE_SLASH = re.compile(r"\s*/\s*")       # "Indie-Rock/Punk/Hyperpop"
+
 # --- Supabase -------------------------------------------------------------
 SUPABASE_TABLE = "music_events"  # table the events are also written to
 SUPABASE_BATCH_SIZE = 500  # rows per insert request
@@ -104,7 +109,7 @@ IMAGE_PREFIX = "events"             # key layout: events/<sha256>/<width>.webp
 
 
 
-VENUE_OPTIONS = ("name", "url", "selectors", "javascript", "detail", "fetch_options", "next_page", "max_pages", "images")
+VENUE_OPTIONS = ("name", "url", "selectors", "javascript", "detail", "fetch_options", "next_page", "max_pages", "images", "ignore_genres")
 SPEC_OPTIONS = ("css", "attr", "regex", "join")  # keys of a selector written as { css = …, regex = …, join = … }
 
 # image_url is the only field a venue can switch off (images = false)
@@ -153,6 +158,9 @@ def load_venues(path: Path) -> list[dict[str, Any]]:
             raise ValueError(f"[{label}] the name is used twice")
         names.add(venue["name"])
         _warn_unknown(label, venue, VENUE_OPTIONS)
+        extra = venue.get("ignore_genres", [])
+        if not isinstance(extra, list) or not all(isinstance(g, str) for g in extra):
+            raise ValueError(f"[{label}] 'ignore_genres' must be a list of strings, e.g. ignore_genres = [\"Lesung\"]")
         if not isinstance(venue.get("images", True), bool):
             raise ValueError(f"[{label}] 'images' must be true or false")
         if "selectors" in venue:
@@ -958,7 +966,33 @@ def enrich_from_detail(rec: dict[str, str], venue: dict[str, Any], fetcher: "Fet
     fill_from_page_meta(rec, page, images)
 
 
-def finalize(rec: dict[str, str], venue_name: str) -> dict[str, Any]:
+def canonical_genre(value: str) -> str:
+    """Reading form of a genre: single spaces, no spaces around '/', lowercase."""
+    return RE_GENRE_SLASH.sub("/", " ".join(value.split())).casefold()
+
+
+def parse_genres(value: str, ignored: Iterable[str] = ()) -> list[str] | None:
+    """'Post-Hardcore | Indie | Punk' → ['Post-Hardcore', 'Indie', 'Punk']; None if nothing is left.
+
+    Non-genres ("Concert", "Konzert/Show", …) are dropped as a whole; a compound such as
+    "Indie-Rock/Punk/Hyperpop" is split. Duplicates keep the casing of their first occurrence.
+    """
+    skip = IGNORED_GENRES | {canonical_genre(g) for g in ignored}
+    genres: list[str] = []
+    seen: set[str] = set()
+    for token in RE_GENRE_LIST.split(value):
+        token = " ".join(token.split())
+        if not token or canonical_genre(token) in skip:
+            continue  # "Konzert/Show" is skipped before the slash split
+        for part in RE_GENRE_SLASH.split(token):
+            key = canonical_genre(part)
+            if key and key not in skip and key not in seen:
+                seen.add(key)
+                genres.append(part.strip())
+    return genres or None
+
+
+def finalize(rec: dict[str, str], venue_name: str, ignore_genres: Iterable[str] = ()) -> dict[str, Any]:
     title = rec.get("title", "")
     date_raw, machine, time_raw = rec.get("date", ""), rec.get("_dt", ""), rec.get("time", "")
     hit = find_time(time_raw)
@@ -973,7 +1007,7 @@ def finalize(rec: dict[str, str], venue_name: str) -> dict[str, Any]:
         "date": parse_date(machine) or parse_date(date_raw),
         "time": (hit[0] if hit else None) or time_from_iso(machine) or time_from_date,
         "status": detect_status(rec.get("status"), title),
-        "genre": rec.get("genre") or None,
+        "genre": parse_genres(rec.get("genre", ""), ignore_genres),
     }
 
 
@@ -1141,7 +1175,7 @@ def scrape_venue(venue: dict[str, Any], fetcher: Fetcher, info: ScrapeInfo) -> l
 
     events, keys = [], set()
     for rec in records:
-        event = finalize(rec, venue["name"])
+        event = finalize(rec, venue["name"], venue.get("ignore_genres", ()))
         if not event["title"]:
             info.untitled += 1
             continue
@@ -1191,7 +1225,12 @@ def to_row(event: dict[str, Any]) -> dict[str, Any]:
     row: dict[str, Any] = {}
     for column in SUPABASE_COLUMNS:
         value = event.get(column)
-        row[column] = (value.strip() or None) if isinstance(value, str) else value
+        if isinstance(value, str):
+            row[column] = value.strip() or None
+        elif isinstance(value, list):
+            row[column] = value or None
+        else:
+            row[column] = value
     return row
 
 def normalize_key_part(value: Any) -> str:
