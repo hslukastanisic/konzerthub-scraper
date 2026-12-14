@@ -77,17 +77,17 @@ Good to know:
 }
 ```
 
-| Field | Content |
-|---|---|
-| `venue_name` | Name of the venue |
-| `title` | Title of the event. Words like "ABGESAGT:" are removed, because they go into `status`. |
-| `description` | Description text |
-| `image_url` | Link to the image – the largest version the website offers, never a resized copy from an image service like `/_next/image` |
-| `event_link` | Link to the event page |
-| `date` | `YYYY-MM-DD`. If the website shows no year, the next matching year is used. If an event block has no date, the date of the day heading above it is used. |
-| `time` | Start time as `HH:MM`. If there are several times, the start beats the door time. |
-| `status` | `"cancelled"`, `"postponed"` or `null`. Detected from keywords in German, English, French and Italian (see `STATUS_KEYWORDS`). |
-| `genre` | Genre(s), separated by commas |
+| Field         | Content                                                                                                                                                  |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `venue_name`  | Name of the venue                                                                                                                                        |
+| `title`       | Title of the event. Words like "ABGESAGT:" are removed, because they go into `status`.                                                                   |
+| `description` | Description text                                                                                                                                         |
+| `image_url`   | Link to the image – the largest version the website offers, never a resized copy from an image service like `/_next/image`                               |
+| `event_link`  | Link to the event page                                                                                                                                   |
+| `date`        | `YYYY-MM-DD`. If the website shows no year, the next matching year is used. If an event block has no date, the date of the day heading above it is used. |
+| `time`        | Start time as `HH:MM`. If there are several times, the start beats the door time.                                                                        |
+| `status`      | `"cancelled"`, `"postponed"`, `"sold out"` or `null`. Detected from keywords in German, English, French and Italian (see `STATUS_KEYWORDS`).             |
+| `genre`       | Genre(s), separated by commas                                                                                                                            |
 
 Fields that can't be found are `null`.
 

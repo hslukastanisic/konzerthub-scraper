@@ -34,7 +34,7 @@ BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "venues.toml"  # the venues to scrape
 OUTPUT_FILE = BASE_DIR / "events.json"
 STORAGE_FILE = BASE_DIR / "adaptive_storage.db"  # element fingerprints for Scrapling's adaptive feature
-REQUEST_DELAY = 0.5  # seconds to wait between two requests
+REQUEST_DELAY = 0.2  # seconds to wait between two requests
 DEFAULT_MAX_PAGES = 5
 
 # ENV shit
@@ -78,13 +78,14 @@ ENV_FILE_FOUND = load_env_file()
 STATUS_KEYWORDS = {
     "cancelled": ("abgesagt", "fällt aus", "entfällt", "cancelled", "canceled", "annulé", "annullato"),
     "postponed": ("verschoben", "neuer termin", "postponed", "rescheduled", "reporté", "rinviato"),
+    "sold out": ("ausverkauft", "sold out", "épuisé", "complet")
 }
 
 FIELDS = ("title", "description", "image_url", "event_link", "date", "time", "status", "genre")
 JOINED_FIELDS = {"description": "\n\n", "genre": ", "}  # join all matches instead of taking only the first
 
 # genre is a JSON array (a list in Python); these values are not genres and are dropped
-IGNORED_GENRES = {"concert", "konzert", "konzert/show", "party", "hinweis", "festival"}
+IGNORED_GENRES = {"concert", "konzert", "konzert/show", "party", "hinweis", "festival", "konzert & tanznacht", "show"}
 RE_GENRE_LIST = re.compile(r"\s*[|,;·•]\s*")  # "Post-Hardcore | Indie | Punk"
 RE_GENRE_SLASH = re.compile(r"\s*/\s*")       # "Indie-Rock/Punk/Hyperpop"
 
@@ -98,18 +99,18 @@ FINGERPRINT_FIELDS = ("venue_name", "title", "date")  # what identifies "the sam
 SUPABASE_COLUMNS = ("venue_name", *FIELDS, "image_variants", "image_width", "image_height")
 
 # --- Images (Cloudflare R2) -------------------------------------------------
-IMAGE_WIDTHS = (400, 800, 1600)     # WebP variants; never upscaled
+IMAGE_WIDTHS = (400, 800)           # WebP variants; never upscaled
 IMAGE_DEFAULT_WIDTH = 800           # the variant stored in eventstwo.image_url
 IMAGE_WEBP_QUALITY = 82
 IMAGE_MAX_BYTES = 15 * 1024 * 1024  # skip source images bigger than this
 IMAGE_MAX_PIXELS = 50_000_000       # decompression-bomb guard
 IMAGE_TIMEOUT = 20.0
-IMAGE_DELAY = 0.25                  # polite pause between two downloads
+IMAGE_DELAY = 0.0                   # polite pause between two downloads
 IMAGE_PREFIX = "events"             # key layout: events/<sha256>/<width>.webp
 
 
 
-VENUE_OPTIONS = ("name", "url", "selectors", "javascript", "detail", "fetch_options", "next_page", "max_pages", "images", "ignore_genres")
+VENUE_OPTIONS = ("name", "url", "selectors", "javascript", "detail", "fetch_options", "next_page", "max_pages", "images", "ignore_genres", "post_more")
 SPEC_OPTIONS = ("css", "attr", "regex", "join")  # keys of a selector written as { css = …, regex = …, join = … }
 
 # image_url is the only field a venue can switch off (images = false)
@@ -172,6 +173,13 @@ def load_venues(path: Path) -> list[dict[str, Any]]:
             if ignored:
                 log.warning("[%s] image_url selector in %s is ignored because images = false",
                             label, " and ".join(ignored))
+        if spec := venue.get("post_more"):
+            if not isinstance(spec, dict) or not isinstance(spec.get("action"), str):
+                raise ValueError(f"[{label}] 'post_more' must be a table with at least action = \"…\"")
+            _warn_unknown(label, spec, ("action", "item", "max", "url", "csrf", "data"), "post_more.")
+            if venue.get("javascript"):
+                log.warning("[%s] post_more needs the cookies of the page fetch – remove javascript = true", label)
+
     return venues
 
 
@@ -1051,6 +1059,25 @@ class Fetcher:
             raise RuntimeError(f"HTTP {page.status} for {url}")
         return page
 
+    def post(self, url: str, data: dict[str, str], venue: dict[str, Any]) -> Any:
+        """POST in the same HTTP session as the page fetch – cookies and CSRF token stay valid."""
+        if (wait := REQUEST_DELAY - (time.monotonic() - self._last_request)) > 0:
+            time.sleep(wait)
+        try:
+            if self._http is None:
+                self._http = self.stack.enter_context(
+                    FetcherSession(impersonate="chrome", stealthy_headers=True, timeout=30, retries=3)
+                )
+            response = self._http.post(
+                url, data=data,
+                headers={"X-Requested-With": "XMLHttpRequest", "Referer": venue["url"]},
+            )
+        finally:
+            self._last_request = time.monotonic()
+        if response.status >= 400:
+            raise RuntimeError(f"HTTP {response.status} for POST {url}")
+        return response
+
 
 # ============================================================================
 # Log output
@@ -1149,6 +1176,52 @@ def log_summary(results: list[tuple[str, int | None, float]], seconds: float) ->
 # Main flow
 # ============================================================================
 
+def response_text(response: Any) -> str:
+    """Raw body of a Scrapling response as text (the load-more POST answers in JSON, not HTML)."""
+    for attr in ("body", "text", "content"):
+        value = getattr(response, attr, None)
+        if isinstance(value, (bytes, bytearray)):
+            return bytes(value).decode("utf-8", "replace")
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
+def load_more(venue: dict[str, Any], page: Selector, fetcher: Fetcher, ex: Extractor, info: ScrapeInfo) -> list[dict]:
+    """Follows a "load more" button that POSTs for a fragment of further events.
+
+    The button posts {action: …} to the listing URL and answers {"events": "<li>…</li>"}; the
+    offset lives in the server session, so the POST reuses the cookies of the page fetch.
+    """
+    spec = venue["post_more"]
+    endpoint = spec.get("url") or venue["url"]
+    item = spec.get("item") or "li"
+    fields = FIELDS if wants_images(venue) else NO_IMAGE_FIELDS
+    csrf = next((n.attrib.get("content", "") for n in page.css(spec.get("csrf") or "meta[name='csrf-token']")), "")
+    records: list[dict] = []
+    for _ in range(int(spec.get("max", 10))):
+        data = {**(spec.get("data") or {}), "action": spec.get("action", "")}
+        if csrf:
+            data["csrf_token"] = csrf
+        response = fetcher.post(endpoint, data, venue)
+        info.pages += 1
+        try:
+            payload = json.loads(response_text(response))
+        except ValueError:
+            log.warning("%s: the load-more response is not JSON – stopping after %s.",
+                        venue["name"], plural(info.pages, "request"))
+            break
+        fragment = payload.get("events") if isinstance(payload, dict) else ""
+        if not isinstance(fragment, str) or not fragment.strip():
+            break  # nothing left
+        # url=endpoint so relative hrefs/background-images in the fragment resolve correctly
+        fragment_page = Selector(f"<div id='more'>{fragment}</div>", url=endpoint)
+        containers = fragment_page.css(f"#more {item}")
+        if not containers:
+            break
+        records += extract_from_containers(fragment_page, containers, venue.get("selectors") or {}, ex, fields)
+    return records
+
 
 def scrape_venue(venue: dict[str, Any], fetcher: Fetcher, info: ScrapeInfo) -> list[dict[str, Any]]:
     ex = Extractor(venue)
@@ -1162,6 +1235,9 @@ def scrape_venue(venue: dict[str, Any], fetcher: Fetcher, info: ScrapeInfo) -> l
         url = ""
         if venue.get("next_page") and (nxt := page.css(venue["next_page"])):
             url = link_url(nxt[0])
+        if "post_more" in venue and page is not None:
+            records += load_more(venue, page, fetcher, ex, info)
+
 
     if venue.get("detail"):
         for rec in records:
