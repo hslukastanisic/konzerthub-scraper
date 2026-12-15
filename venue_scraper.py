@@ -110,7 +110,7 @@ IMAGE_PREFIX = "events"             # key layout: events/<sha256>/<width>.webp
 
 
 
-VENUE_OPTIONS = ("name", "url", "selectors", "javascript", "detail", "fetch_options", "next_page", "max_pages", "images", "ignore_genres", "post_more")
+VENUE_OPTIONS = ("name", "url", "selectors", "javascript", "detail", "fetch_options", "next_page", "max_pages", "images", "ignore_genres", "post_more", "only")
 SPEC_OPTIONS = ("css", "attr", "regex", "join")  # keys of a selector written as { css = …, regex = …, join = … }
 
 # image_url is the only field a venue can switch off (images = false)
@@ -164,6 +164,8 @@ def load_venues(path: Path) -> list[dict[str, Any]]:
             raise ValueError(f"[{label}] 'ignore_genres' must be a list of strings, e.g. ignore_genres = [\"Lesung\"]")
         if not isinstance(venue.get("images", True), bool):
             raise ValueError(f"[{label}] 'images' must be true or false")
+        if not isinstance(venue.get("only", ""), str):
+            raise ValueError(f"[{label}] 'only' must be a regex string, e.g. only = \"KONZERT\"")
         if "selectors" in venue:
             _check_fields(label, "selectors", venue["selectors"], ("event", *FIELDS))
         if isinstance(venue.get("detail"), dict):
@@ -1250,7 +1252,10 @@ def scrape_venue(venue: dict[str, Any], fetcher: Fetcher, info: ScrapeInfo) -> l
                     log.warning("Detail page %s: %s", rec["event_link"], exc)
 
     events, keys = [], set()
+    only = venue.get("only")
     for rec in records:
+        if only and not any(re.search(only, str(v), re.I) for v in rec.values() if v):
+            continue
         event = finalize(rec, venue["name"], venue.get("ignore_genres", ()))
         if not event["title"]:
             info.untitled += 1
