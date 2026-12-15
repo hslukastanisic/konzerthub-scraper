@@ -1369,7 +1369,7 @@ def write_supabase(events: list[dict[str, Any]], scraped: set[str]) -> tuple[int
         venue_rows[row["fingerprint"]] = row  # last occurrence wins
     if merged:
         log.info("  %s %s with identical venue/title/date merged before the Supabase upload",
-                 paint("i", "cyan"), plural(merged, "duplicate event"))
+                 paint("i", "red"), plural(merged, "duplicate event"))
 
     upserted = deactivated = 0
     failed: list[str] = []
