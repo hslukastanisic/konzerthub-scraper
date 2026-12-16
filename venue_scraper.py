@@ -96,17 +96,40 @@ SUPABASE_URL_ENV = "SUPABASE_URL"
 # the key is read from the first of these that is set; the service_role key bypasses RLS
 SUPABASE_KEY_ENVS = ("SUPABASE_KEY", "SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_SECRET_KEY", "SUPABASE_ANON_KEY")
 FINGERPRINT_FIELDS = ("venue_name", "title", "date")  # what identifies "the same event" across runs
-SUPABASE_COLUMNS = ("venue_name", *FIELDS, "image_variants", "image_width", "image_height")
+SUPABASE_COLUMNS = ("venue_name", *FIELDS, "image_variants", "image_width", "image_height",
+                    "image_source", "image_etag", "image_checked_at", "detail_checked_at")
 
 # --- Images (Cloudflare R2) -------------------------------------------------
+# Rule: an event either has its picture as WebP variants in R2, or it has no picture at all.
+# A link to the venue's original file is never written to Supabase (a 50-megapixel press
+# photo freezes the canvas while the browser decodes it).
 IMAGE_WIDTHS = (400, 800)           # WebP variants; never upscaled
-IMAGE_DEFAULT_WIDTH = 800           # the variant stored in eventstwo.image_url
+IMAGE_DEFAULT_WIDTH = 800           # the variant stored in music_events.image_url
 IMAGE_WEBP_QUALITY = 82
-IMAGE_MAX_BYTES = 15 * 1024 * 1024  # skip source images bigger than this
-IMAGE_MAX_PIXELS = 50_000_000       # decompression-bomb guard
-IMAGE_TIMEOUT = 20.0
+IMAGE_MAX_BYTES = 80 * 1024 * 1024  # press photos of 25–30 MB must still go through
+IMAGE_MAX_PIXELS = 200_000_000      # decompression-bomb guard (a 9000 × 6000 photo is 54 MP)
+IMAGE_TIMEOUT = 60.0                # per request; big originals on slow venue servers take a while
+IMAGE_ATTEMPTS = 3                  # downloads / uploads are retried (timeouts, 429, 5xx)
+IMAGE_RETRY_DELAY = 2.0             # seconds, doubled after every failed attempt
 IMAGE_DELAY = 0.0                   # polite pause between two downloads
 IMAGE_PREFIX = "events"             # key layout: events/<sha256>/<width>.webp
+IMAGE_COLUMNS = ("image_url", "image_variants", "image_width", "image_height", "image_source", "image_etag", "image_checked_at")
+# Image cache: a picture whose venue URL (image_source) is already in Supabase with its variants is
+# not downloaded again. Once a week the venue is asked whether the file changed (If-None-Match /
+# If-Modified-Since: a "304 Not Modified" costs no download).
+CACHE_COLUMNS = ("image_source", "image_etag", "image_checked_at")
+IMAGE_RECHECK_DAYS = 7
+# Detail cache: a concert whose link is already in Supabase doesn't get its detail page loaded again –
+# description, genre, picture … come from Supabase. The detail page is loaded again once a week, and
+# every day in the last week before the concert (that's when it gets cancelled or sells out).
+DETAIL_RECHECK_DAYS = 7
+DETAIL_DAILY_BEFORE_DAYS = 7
+# some venues block unknown clients or hotlinking: the second try looks like a browser on their site
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+}
 
 
 
@@ -869,6 +892,7 @@ class ScrapeInfo:
     pages: int = 0
     detail_pages: int = 0
     detail_errors: int = 0
+    detail_known: int = 0  # detail pages not loaded: the concert is known (see DETAIL_RECHECK_DAYS)
     untitled: int = 0  # event blocks skipped because no title was found
 
 
@@ -1137,9 +1161,10 @@ def log_detail(label: str, value: str) -> None:
 def log_venue_result(venue: dict[str, Any], events: list[dict], info: ScrapeInfo, seconds: float) -> None:
     """One result line per venue plus details: missing fields, detected selector."""
     parts = [info.method, "browser" if venue.get("javascript") else "", plural(info.pages, "page")]
-    if info.detail_pages:
+    if info.detail_pages or info.detail_known:
         failed = f" ({info.detail_errors} failed)" if info.detail_errors else ""
-        parts.append(plural(info.detail_pages, "detail page") + failed)
+        known = f", {info.detail_known} known" if info.detail_known else ""
+        parts.append(plural(info.detail_pages, "detail page") + failed + known)
     parts.append(f"{seconds:.1f} s")
     mark = paint("✓", "green") if events else paint("✗", "red")
     log.info("  %s %s  %s", mark, paint(plural(len(events), "event"), "bold"), paint(" · ".join(p for p in parts if p), "dim"))
@@ -1225,7 +1250,84 @@ def load_more(venue: dict[str, Any], page: Selector, fetcher: Fetcher, ex: Extra
     return records
 
 
-def scrape_venue(venue: dict[str, Any], fetcher: Fetcher, info: ScrapeInfo) -> list[dict[str, Any]]:
+def detail_is_fresh(stored: dict[str, Any]) -> bool:
+    """Loaded recently enough – once a week, every day in the last week before the concert."""
+    try:
+        checked = datetime.fromisoformat(str(stored.get("detail_checked_at")).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    now = datetime.now(timezone.utc)
+    try:
+        soon = date.fromisoformat(str(stored.get("date"))[:10]) - now.date() <= timedelta(days=DETAIL_DAILY_BEFORE_DAYS)
+    except ValueError:
+        soon = True
+    return now - checked < timedelta(hours=20 if soon else DETAIL_RECHECK_DAYS * 24 - 4)
+
+
+def merge_stored(event: dict[str, Any], stored: dict[str, Any], detail_fields: set[str], images: bool) -> None:
+    """Fills an event whose detail page was skipped with what that page gave last time (its row in
+    Supabase): fields the detail page sets, and fields the listing left empty."""
+    for field in FIELDS:
+        if field == "event_link":
+            continue
+        if field == "image_url":
+            # the venue's picture URL – the image cache then finds the WebP variants without a download
+            if images and (source := stored.get("image_source")) and (field in detail_fields or not event.get(field)):
+                event[field] = source
+            continue
+        value = stored.get(field)
+        if field == "time" and value:
+            value = str(value)[:5]  # the table gives "20:00:00", the scraper writes "20:00"
+        if value not in (None, "", []) and (field in detail_fields or event.get(field) in (None, "", [])):
+            event[field] = value
+    event["detail_checked_at"] = stored.get("detail_checked_at")
+
+
+def load_known_details(venues: list[str]) -> dict[tuple[str, str], dict[str, Any]]:
+    """{(venue, event link): row} of the concerts already in Supabase – for the detail cache.
+    Without the detail_checked_at column the cache is off for this run (detail pages as before)."""
+    global _detail_column
+    client = supabase_client()
+    if client is None or not venues:
+        return {}
+    columns = ["venue_name", "event_link", "detail_checked_at", *[f for f in FIELDS if f != "event_link"]]
+    if _cache_columns:
+        columns.append("image_source")
+    known: dict[tuple[str, str], dict[str, Any]] = {}
+    for attempt in range(2):
+        try:
+            start, page = 0, 1000  # PostgREST returns at most 1000 rows per request
+            while True:
+                rows = (client.table(SUPABASE_TABLE)
+                              .select(",".join(columns))
+                              .in_("venue_name", venues)
+                              .not_.is_("event_link", "null")
+                              .range(start, start + page - 1)
+                              .execute()).data or []
+                for row in rows:
+                    known[(row["venue_name"], row["event_link"])] = row
+                if len(rows) < page:
+                    return known
+                start += page
+        except Exception as exc:
+            text = str(exc)
+            if "image_source" in text and attempt == 0:
+                columns.remove("image_source")  # image cache SQL not run yet: details still work
+                continue
+            if "detail_checked_at" in text:
+                _detail_column = False
+                log.error("Supabase: music_events has no detail_checked_at column yet – run the SQL for the "
+                          "detail cache once. This run loads every detail page as before.")
+            else:
+                log.warning("Supabase: could not read the known concerts (%s) – every detail page is loaded.", exc)
+            return {}
+    return known
+
+
+def scrape_venue(venue: dict[str, Any], fetcher: Fetcher, info: ScrapeInfo,
+                 known: dict[tuple[str, str], dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """known: rows already in Supabase by (venue, event link) – their detail pages are skipped (load_known_details)."""
+    known = known or {}
     ex = Extractor(venue)
     records: list[dict[str, str]] = []
     url, seen = venue["url"], set()
@@ -1241,22 +1343,40 @@ def scrape_venue(venue: dict[str, Any], fetcher: Fetcher, info: ScrapeInfo) -> l
             records += load_more(venue, page, fetcher, ex, info)
 
 
+    stored_of: dict[int, dict[str, Any]] = {}   # id(rec) -> its row in Supabase, if known
+    checked_now: set[int] = set()                # id(rec) of the records whose detail page was loaded now
+    now = datetime.now(timezone.utc).isoformat()
     if venue.get("detail"):
         for rec in records:
-            if rec.get("event_link"):
-                info.detail_pages += 1
-                try:
-                    enrich_from_detail(rec, venue, fetcher, ex)
-                except Exception as exc:  # one broken detail page must not stop the rest
-                    info.detail_errors += 1
-                    log.warning("Detail page %s: %s", rec["event_link"], exc)
+            if not (link := rec.get("event_link")):
+                continue
+            stored = known.get((venue["name"], link))
+            if stored:
+                stored_of[id(rec)] = stored
+                if detail_is_fresh(stored):
+                    info.detail_known += 1
+                    continue
+            info.detail_pages += 1
+            try:
+                enrich_from_detail(rec, venue, fetcher, ex)
+                checked_now.add(id(rec))
+            except Exception as exc:  # one broken detail page must not stop the rest
+                info.detail_errors += 1
+                log.warning("Detail page %s: %s", rec["event_link"], exc)
 
     events, keys = [], set()
     only = venue.get("only")
+    detail_fields = set(venue["detail"]) if isinstance(venue.get("detail"), dict) else set()
     for rec in records:
-        if only and not any(re.search(only, str(v), re.I) for v in rec.values() if v):
+        stored = stored_of.get(id(rec))
+        values = [*rec.values(), *(stored.values() if stored and id(rec) not in checked_now else ())]
+        if only and not any(re.search(only, str(v), re.I) for v in values if v):
             continue
         event = finalize(rec, venue["name"], venue.get("ignore_genres", ()))
+        if id(rec) in checked_now:
+            event["detail_checked_at"] = now
+        elif stored:  # detail page skipped (or it failed): what it gave last time
+            merge_stored(event, stored, detail_fields, wants_images(venue))
         if not event["title"]:
             info.untitled += 1
             continue
@@ -1301,10 +1421,24 @@ def supabase_credentials() -> tuple[str, str] | None:
     return url, key
 
 
+_cache_columns = True  # False when music_events has no image_source/… columns yet (see load_image_cache)
+_detail_column = True  # False when music_events has no detail_checked_at column yet (see load_known_details)
+
+
 def to_row(event: dict[str, Any]) -> dict[str, Any]:
-    """Event dict → row of the eventstwo table (empty strings become NULL)."""
+    """Event dict → row of the music_events table (empty strings become NULL).
+
+    Without WebP variants the image columns are left out: the upsert then keeps a picture an
+    earlier run stored, and a new row starts without one (never a link to the original file)."""
     row: dict[str, Any] = {}
+    with_image = bool(event.get("image_variants"))
     for column in SUPABASE_COLUMNS:
+        if column in IMAGE_COLUMNS and not with_image:
+            continue
+        if column in CACHE_COLUMNS and not _cache_columns:
+            continue
+        if column == "detail_checked_at" and not _detail_column:
+            continue
         value = event.get(column)
         if isinstance(value, str):
             row[column] = value.strip() or None
@@ -1376,13 +1510,16 @@ def write_supabase(events: list[dict[str, Any]], scraped: set[str]) -> tuple[int
     for venue_name in sorted(scraped):
         rows = list(rows_by_venue.get(venue_name, {}).values())
         try:
-            for start in range(0, len(rows), SUPABASE_BATCH_SIZE):
-                batch = rows[start : start + SUPABASE_BATCH_SIZE]
-                # resolution=merge-duplicates: matching fingerprint -> UPDATE (id untouched),
-                # otherwise INSERT. No delete, so ids stay stable.
-                (client.table(SUPABASE_TABLE)
-                       .upsert(batch, on_conflict="fingerprint", returning="minimal")
-                       .execute())
+            # rows with and without picture go in separate requests: one request has one column list
+            groups = ([r for r in rows if "image_variants" in r], [r for r in rows if "image_variants" not in r])
+            for group in groups:
+                for start in range(0, len(group), SUPABASE_BATCH_SIZE):
+                    batch = group[start : start + SUPABASE_BATCH_SIZE]
+                    # resolution=merge-duplicates: matching fingerprint -> UPDATE (id untouched),
+                    # otherwise INSERT. No delete, so ids stay stable.
+                    (client.table(SUPABASE_TABLE)
+                           .upsert(batch, on_conflict="fingerprint", returning="minimal")
+                           .execute())
 
             # Everything of this venue not touched by the upsert above is no longer on the site.
             response = (client.table(SUPABASE_TABLE)
@@ -1395,6 +1532,20 @@ def write_supabase(events: list[dict[str, Any]], scraped: set[str]) -> tuple[int
         except Exception as exc:  # a table/network error must not abort the whole run
             log.warning("Supabase: %s – %s", venue_name, exc)
             failed.append(venue_name)
+
+    # Pictures without WebP variants are links to the venue's original file (older runs wrote
+    # those): take them out, the event shows without a picture until a run converts it.
+    try:
+        response = (client.table(SUPABASE_TABLE)
+                          .update({"image_url": None, "image_width": None, "image_height": None,
+                                   **({c: None for c in CACHE_COLUMNS} if _cache_columns else {})}, count="exact")
+                          .is_("image_variants", "null")
+                          .not_.is_("image_url", "null")
+                          .execute())
+        if cleared := getattr(response, "count", None) or 0:
+            log.info("  %s %s removed (no WebP variants)", paint("i", "red"), plural(cleared, "original picture link"))
+    except Exception as exc:
+        log.warning("Supabase: could not remove the original picture links – %s", exc)
 
     log.info("  %s %s upserted, %s deactivated in Supabase table %r%s",
              paint("✓", "green"), plural(upserted, "event"), deactivated, SUPABASE_TABLE,
@@ -1434,58 +1585,118 @@ def r2_config() -> tuple[Any, str, str] | None:
     return client, bucket, public
 
 
-def webp_variants(raw: bytes) -> tuple[dict[int, bytes], int, int] | None:
-    """{width: WebP bytes}, source width, source height – None if the bytes aren't a usable image."""
+class ImageError(Exception):
+    """A picture that can't be turned into WebP variants (the event is then saved without one)."""
+
+
+def webp_variants(raw: bytes) -> tuple[dict[int, bytes], int, int]:
+    """{width: WebP bytes}, source width, source height. Raises ImageError with the reason."""
+    from PIL import Image, ImageOps
+
+    Image.MAX_IMAGE_PIXELS = IMAGE_MAX_PIXELS  # our own guard below; Pillow's default refuses ~180 MP
     try:
-        from PIL import Image, ImageOps
+        pillow_heif = __import__("pillow_heif")  # optional: iPhone HEIC photos
+        pillow_heif.register_heif_opener()
     except ImportError:
-        log.warning("Pillow is not installed (pip install pillow) – image URLs stay as scraped.")
-        return None
+        pass
     try:
         with Image.open(io.BytesIO(raw)) as img:
-            if img.width * img.height > IMAGE_MAX_PIXELS:
-                return None
+            width, height = img.size
+            if width * height > IMAGE_MAX_PIXELS:
+                raise ImageError(f"{width} × {height} px is more than {IMAGE_MAX_PIXELS // 1_000_000} MP")
+            if (img.getexif().get(0x0112) or 1) in (5, 6, 7, 8):  # rotated by 90°: the picture is upright later
+                width, height = height, width
+            # JPEG can decode straight at 1/2, 1/4, 1/8 of its size: a 9000 px press photo is
+            # read at ~1100 px instead of 9000 (much faster, a fraction of the memory)
+            biggest = max(IMAGE_WIDTHS)
+            if img.format == "JPEG" and width > biggest * 2:
+                scale = biggest / width
+                img.draft(img.mode, (round(img.size[0] * scale), round(img.size[1] * scale)))
+            if getattr(img, "is_animated", False):
+                img.seek(0)  # GIF / animated WebP: the first frame
+            img.load()
             img = ImageOps.exif_transpose(img)  # rotate correctly before the EXIF block is dropped
-            width, height = img.width, img.height
-            rgb = img.convert("RGB")  # CMYK / palette / RGBA → RGB, no alpha in WebP here
-            blobs: dict[int, bytes] = {}
-            for target in sorted({min(w, width) for w in IMAGE_WIDTHS}):
-                if target == width:
-                    resized = rgb
-                else:
-                    resized = rgb.resize((target, max(1, round(height * target / width))), Image.LANCZOS)
-                buffer = io.BytesIO()
-                resized.save(buffer, "WEBP", quality=IMAGE_WEBP_QUALITY, method=6)
-                blobs[target] = buffer.getvalue()
-            return blobs, width, height
-    except Exception:  # unknown format, truncated download, …
-        return None
+            alpha = img.mode in ("RGBA", "LA", "PA") or "transparency" in img.info
+            base = img.convert("RGBA" if alpha else "RGB")  # CMYK / palette / 16-bit → 8-bit RGB(A)
+    except ImageError:
+        raise
+    except Image.DecompressionBombError as exc:
+        raise ImageError(str(exc)) from exc
+    except Exception as exc:  # unknown format (SVG, HTML error page, …), truncated download
+        raise ImageError(f"not a readable picture ({exc.__class__.__name__}: {exc})") from exc
+
+    blobs: dict[int, bytes] = {}
+    for target in sorted({min(w, width) for w in IMAGE_WIDTHS}):
+        size = (target, max(1, round(height * target / width)))
+        resized = base if base.size == size else base.resize(size, Image.LANCZOS, reducing_gap=3.0)
+        buffer = io.BytesIO()
+        resized.save(buffer, "WEBP", quality=IMAGE_WEBP_QUALITY, method=6)
+        data = buffer.getvalue()
+        with Image.open(io.BytesIO(data)) as check:  # never upload a broken file
+            if check.format != "WEBP" or check.size != size:
+                raise ImageError(f"WebP check failed for {target} px")
+        blobs[target] = data
+    return blobs, width, height
 
 
 def r2_object_exists(client: Any, bucket: str, key: str) -> bool:
-    from botocore.exceptions import ClientError
-
     try:
         client.head_object(Bucket=bucket, Key=key)
         return True
-    except ClientError as exc:
-        if str(exc.response.get("Error", {}).get("Code", "")) in {"404", "NoSuchKey", "NotFound"}:
+    except Exception as exc:
+        code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", ""))
+        if code in {"404", "NoSuchKey", "NotFound"}:
             return False
         raise
 
 
-def store_image(client: Any, bucket: str, public: str, raw: bytes) -> tuple[dict[str, Any], int] | None:
-    """Uploads the missing variants; returns (columns for the event row, number of objects written)."""
-    variants = webp_variants(raw)
-    if variants is None:
+def picture_size(raw: bytes) -> tuple[int, int] | None:
+    """Width and height as shown (EXIF rotation applied), read from the header only – no decoding."""
+    try:
+        from PIL import Image
+
+        Image.MAX_IMAGE_PIXELS = IMAGE_MAX_PIXELS
+        with Image.open(io.BytesIO(raw)) as img:
+            width, height = img.size
+            if (img.getexif().get(0x0112) or 1) in (5, 6, 7, 8):
+                width, height = height, width
+            return width, height
+    except Exception:
         return None
-    blobs, width, height = variants
+
+
+def r2_retry(action: Any, what: str) -> Any:
+    """Runs an R2 call, retried on top of boto3's own retries; raises ImageError at the end."""
+    for attempt in range(1, IMAGE_ATTEMPTS + 1):
+        try:
+            return action()
+        except Exception as exc:
+            if attempt == IMAGE_ATTEMPTS:
+                raise ImageError(f"R2 {what} failed: {exc}") from exc
+            time.sleep(IMAGE_RETRY_DELAY * 2 ** (attempt - 1))
+
+
+def store_image(client: Any, bucket: str, public: str, raw: bytes) -> tuple[dict[str, Any], int]:
+    """Uploads the missing variants; returns (columns for the event row, number of objects written).
+    Raises ImageError if the picture can't be converted or not every variant reaches R2.
+
+    The keys depend only on the bytes, so a picture already in R2 is found before it is encoded."""
     folder = f"{IMAGE_PREFIX}/{hashlib.sha256(raw).hexdigest()[:16]}"
-    urls: dict[int, str] = {}
+    url_of = lambda target: f"{public}/{folder}/{target}.webp"  # noqa: E731
+    if size := picture_size(raw):
+        width, height = size
+        targets = sorted({min(w, width) for w in IMAGE_WIDTHS})
+        keys = [f"{folder}/{t}.webp" for t in targets]
+        if all(r2_retry(lambda k=k: r2_object_exists(client, bucket, k), f"lookup of {k}") for k in keys):
+            return image_row({t: url_of(t) for t in targets}, width, height), 0  # nothing to encode
+
+    blobs, width, height = webp_variants(raw)
     written = 0
     for target, data in blobs.items():
         key = f"{folder}/{target}.webp"
-        if not r2_object_exists(client, bucket, key):
+        def put(key: str = key, data: bytes = data) -> bool:
+            if r2_object_exists(client, bucket, key):
+                return False
             client.put_object(
                 Bucket=bucket,
                 Key=key,
@@ -1494,52 +1705,168 @@ def store_image(client: Any, bucket: str, public: str, raw: bytes) -> tuple[dict
                 # keys are content-addressed, so the bytes at a URL can never change
                 CacheControl="public, max-age=31536000, immutable",
             )
-            written += 1
-        urls[target] = f"{public}/{key}"
-    row = {
+            return True
+        written += r2_retry(put, f"upload of {key}")
+    return image_row({t: url_of(t) for t in blobs}, width, height), written
+
+
+def image_row(urls: dict[int, str], width: int, height: int) -> dict[str, Any]:
+    return {
         "image_url": urls.get(IMAGE_DEFAULT_WIDTH) or urls[max(urls)],
         "image_variants": {str(w): u for w, u in sorted(urls.items())},
         "image_width": width,
         "image_height": height,
     }
-    return row, written
 
 
-def download_image(http: Any, url: str) -> bytes | None:
-    try:
-        with http.stream("GET", url) as response:
-            response.raise_for_status()
-            if not (response.headers.get("content-type") or "").lower().startswith("image/"):
-                return None
-            raw = bytearray()
-            for chunk in response.iter_bytes():
-                raw += chunk
-                if len(raw) > IMAGE_MAX_BYTES:
-                    return None
-            return bytes(raw)
-    except Exception as exc:
-        log.debug("image %s: %s", url, exc)
+@dataclass
+class Download:
+    raw: bytes | None  # None: the venue answered "304 Not Modified"
+    etag: str | None   # ETag or Last-Modified, for the next check
+
+
+def download_image(http: Any, url: str, referer: str | None = None, etag: str | None = None) -> Download:
+    """The picture's bytes. With etag (from an earlier run) the venue may answer "not modified".
+    Retries timeouts, 429 and 5xx; on 401/403 (bots / hotlinking blocked) it asks again like a
+    browser on the venue's page. Raises ImageError with the reason."""
+    if not url.startswith(("http://", "https://")):
+        raise ImageError("not an http(s) URL")
+    conditional: dict[str, str] = {}
+    if etag:
+        conditional = {"If-Modified-Since": etag[3:]} if etag.startswith("lm:") else {"If-None-Match": etag}
+    headers: dict[str, str] = dict(conditional)
+    as_browser = False
+    reason = "no attempt"
+    for attempt in range(1, IMAGE_ATTEMPTS + 1):
+        try:
+            with http.stream("GET", url, headers=headers) as response:
+                status = response.status_code
+                if status == 304 and conditional:
+                    return Download(None, etag)
+                if status in (401, 403) and not as_browser:
+                    as_browser = True
+                    headers = {**conditional, **BROWSER_HEADERS, **({"Referer": referer} if referer else {})}
+                    reason = f"HTTP {status}"
+                    continue  # straight away, as a browser
+                if status >= 400:
+                    raise ImageError(f"HTTP {status}")  # 429 / 5xx are retried below, 404 & co. not
+                content_type = (response.headers.get("content-type") or "").lower()
+                if content_type.startswith(("text/html", "application/json")):
+                    raise ImageError(f"got {content_type.split(';')[0]} instead of a picture")
+                raw = bytearray()
+                for chunk in response.iter_bytes():
+                    raw += chunk
+                    if len(raw) > IMAGE_MAX_BYTES:
+                        raise ImageError(f"bigger than {IMAGE_MAX_BYTES // (1024 * 1024)} MB")
+                if not raw:
+                    raise ImageError("empty response")
+                validator = response.headers.get("etag")
+                if not validator and (modified := response.headers.get("last-modified")):
+                    validator = "lm:" + modified
+                return Download(bytes(raw), validator)
+        except ImageError as exc:
+            reason = str(exc)
+            if not (reason == "HTTP 429" or reason.startswith("HTTP 5")):
+                raise
+        except Exception as exc:  # timeout, connection reset, DNS, …
+            reason = f"{exc.__class__.__name__}: {exc}"
+        if attempt < IMAGE_ATTEMPTS:
+            time.sleep(IMAGE_RETRY_DELAY * 2 ** (attempt - 1))
+    raise ImageError(reason)
+
+
+def drop_image(event: dict[str, Any]) -> None:
+    """No picture for this event: nothing image-related goes to Supabase (see write_supabase)."""
+    for column in IMAGE_COLUMNS:
+        event[column] = None
+
+
+def supabase_client() -> Any | None:
+    if (credentials := supabase_credentials()) is None:
         return None
+    try:
+        from supabase import create_client
+    except ImportError:
+        return None
+    return create_client(*credentials)
+
+
+def load_image_cache() -> dict[str, dict[str, Any]]:
+    """{venue image URL: its stored image columns} for every row that already has WebP variants.
+
+    If music_events has no image_source column yet, the cache is off for this run (everything is
+    processed as before) and the columns are left out of the upload."""
+    global _cache_columns
+    client = supabase_client()
+    if client is None:
+        return {}
+    cache: dict[str, dict[str, Any]] = {}
+    try:
+        start, page = 0, 1000  # PostgREST returns at most 1000 rows per request
+        while True:
+            response = (client.table(SUPABASE_TABLE)
+                              .select(",".join(IMAGE_COLUMNS))
+                              .not_.is_("image_source", "null")
+                              .not_.is_("image_variants", "null")
+                              .range(start, start + page - 1)
+                              .execute())
+            rows = response.data or []
+            for row in rows:
+                if row.get("image_variants") and row.get("image_url"):
+                    cache[row["image_source"]] = row
+            if len(rows) < page:
+                break
+            start += page
+    except Exception as exc:
+        if "image_source" in str(exc):
+            _cache_columns = False
+            log.error("Supabase: music_events has no image_source column yet – run the SQL for the image "
+                      "cache once. This run processes every picture as before.")
+        else:
+            log.warning("Supabase: could not read the image cache (%s) – every picture is processed.", exc)
+        return {}
+    return cache
+
+
+def is_fresh(checked_at: Any) -> bool:
+    try:
+        checked = datetime.fromisoformat(str(checked_at).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return datetime.now(timezone.utc) - checked < timedelta(days=IMAGE_RECHECK_DAYS)
 
 
 def store_images(events: list[dict[str, Any]]) -> None:
     """Downloads each poster, uploads WebP variants to R2 and rewrites image_url to the R2 URL.
 
-    Failures are non-fatal: the event keeps the URL the venue serves, so nothing breaks.
+    Either an event gets all its variants in R2, or it gets no picture: on any failure the image
+    columns are left out of the Supabase upload (a picture stored by an earlier run stays) and a new
+    event is saved without one. Never a link to the venue's original file.
+
+    Pictures known from an earlier run (same venue URL) are taken from Supabase without a download;
+    once a week the venue is asked whether the file changed.
     """
     config = r2_config()
     if config is None:
-        log.warning("R2_* not set – image URLs stay as scraped.")
+        log.error("R2_* not set or boto3 missing – events are saved without new pictures.")
+        for event in events:
+            drop_image(event)
         return
     try:
         import httpx
-    except ImportError:
-        log.warning("httpx is not installed – image URLs stay as scraped.")
+        from PIL import Image  # noqa: F401  (only checks that Pillow is there)
+    except ImportError as exc:
+        log.error("%s is not installed (pip install httpx pillow) – events are saved without new pictures.", exc.name)
+        for event in events:
+            drop_image(event)
         return
 
     client, bucket, public = config
-    cache: dict[str, tuple[dict[str, Any], int] | None] = {}
-    uploaded = reused = failed = 0
+    known = load_image_cache()
+    now = datetime.now(timezone.utc).isoformat()
+    results: dict[str, dict[str, Any] | ImageError] = {}
+    counts = Counter()
+    failures: dict[str, str] = {}
     with httpx.Client(
         follow_redirects=True,
         timeout=IMAGE_TIMEOUT,
@@ -1547,27 +1874,56 @@ def store_images(events: list[dict[str, Any]]) -> None:
     ) as http:
         for event in events:
             source = event.get("image_url")
-            # skip nothing-to-do, non-HTTP and vector images (no raster resize for SVG)
-            if not source or not source.startswith(("http://", "https://")) or source.lower().endswith(".svg"):
+            if not source:
+                drop_image(event)
                 continue
-            if source not in cache:
-                raw = download_image(http, source)
-                cache[source] = store_image(client, bucket, public, raw) if raw else None
-                time.sleep(IMAGE_DELAY)
-            stored = cache[source]
-            if stored is None:
-                failed += 1
+            if source not in results:
+                results[source] = process_image(http, client, bucket, public, source, event.get("event_link"),
+                                                known.get(source), now, counts)
+                if counts["_downloaded"]:
+                    counts["_downloaded"] = 0
+                    time.sleep(IMAGE_DELAY)
+            stored = results[source]
+            if isinstance(stored, ImageError):
+                failures[source] = str(stored)
+                drop_image(event)
                 continue
-            row, written = stored
-            event.update(row)
-            uploaded += 1 if written else 0
-            reused += 0 if written else 1
+            event.update(stored)
 
     log.info(
-        "  %s %s stored in R2 (%s already there, %s failed)",
-        paint("✓", "green"), plural(uploaded + reused, "image"), reused, failed,
+        "  %s %s: %s from the cache, %s unchanged (checked), %s new in R2, %s already in R2 · %s without a picture",
+        paint("✓", "green"), plural(len(results) - len(failures), "picture"), counts["cached"], counts["unchanged"],
+        counts["uploaded"], counts["reused"], len(failures),
     )
+    for source, reason in failures.items():
+        log_detail("no picture", f"{reason} – {source}")
 
+
+def process_image(http: Any, client: Any, bucket: str, public: str, source: str, referer: str | None,
+                  cached: dict[str, Any] | None, now: str, counts: Counter) -> dict[str, Any] | ImageError:
+    """The image columns for one venue picture URL (or the ImageError why there is none)."""
+    if cached and is_fresh(cached.get("image_checked_at")):
+        counts["cached"] += 1
+        return cached  # known and checked this week: no request at all
+    try:
+        download = download_image(http, source, referer, cached.get("image_etag") if cached else None)
+        if download.raw is None:  # 304: the venue's file is the one we have
+            counts["unchanged"] += 1
+            return {**cached, "image_checked_at": now}
+        counts["_downloaded"] = 1
+        row, written = store_image(client, bucket, public, download.raw)
+        counts["uploaded" if written else "reused"] += 1
+        return {**row, "image_source": source, "image_etag": download.etag, "image_checked_at": now}
+    except ImageError as exc:
+        if cached:  # the venue is unreachable right now: keep the picture we have
+            counts["cached"] += 1
+            return cached
+        return exc
+    except Exception as exc:  # anything unexpected: this one picture is lost, the run goes on
+        if cached:
+            counts["cached"] += 1
+            return cached
+        return ImageError(f"{exc.__class__.__name__}: {exc}")
 
 
 def main() -> int:
@@ -1579,7 +1935,7 @@ def main() -> int:
     parser.add_argument("--show-browser", action="store_true", help="show the browser for JavaScript pages")
     parser.add_argument("--debug", action="store_true", help="verbose logging")
     parser.add_argument("--no-supabase", action="store_true", help="only write the JSON file, skip the Supabase upload")
-    parser.add_argument("--no-images", action="store_true", help="keep the venue image URLs, don't upload to R2")
+    parser.add_argument("--no-images", action="store_true", help="skip the pictures (no R2 upload; pictures already in Supabase stay)")
     args = parser.parse_args()
 
     setup_logging(args.debug)
@@ -1609,6 +1965,7 @@ def main() -> int:
     problems: list[str] = []
     results: list[tuple[str, int | None, float]] = []  # (venue, number of events or None if failed, seconds)
     run_start = time.monotonic()
+    known = {} if args.no_supabase else load_known_details([v["name"] for v in venues if v.get("detail")])
     with ExitStack() as stack:
         fetcher = Fetcher(stack, show_browser=args.show_browser)
         for venue in venues:
@@ -1616,7 +1973,7 @@ def main() -> int:
             log.info("%s  %s", paint(venue["name"], "bold"), paint(venue["url"], "dim"))
             info, start = ScrapeInfo(), time.monotonic()
             try:
-                events = scrape_venue(venue, fetcher, info)
+                events = scrape_venue(venue, fetcher, info, known)
             except Exception as exc:
                 seconds = time.monotonic() - start
                 log.error("failed after %.1f s: %s", seconds, exc)
@@ -1632,7 +1989,10 @@ def main() -> int:
             if not events:
                 problems.append(venue["name"])
 
-    if not args.no_images:
+    if args.no_images:
+        for event in new_events:  # never the venue's original link; pictures already in Supabase stay
+            drop_image(event)
+    else:
         store_images(new_events)
     write_output(args.output, new_events, scraped, [v["name"] for v in configured])
     if not args.no_supabase:
