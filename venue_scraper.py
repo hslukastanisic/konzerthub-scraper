@@ -473,6 +473,97 @@ RE_STATUS_SUFFIX = re.compile(rf"[\s–-]*[(\[]\s*(?:{_STATUS_ALT})\s*[)\]]\s*$"
 RE_STATUS_DASH = re.compile(rf"(?:(?:\s+[-/|]|\s*[–—:,])\s*(?:{_STATUS_ALT})[\s!.*]*)+$", re.I)
 
 
+# --- Clean titles: no status, date or time in them --------------------------------------------
+# Kept: country codes "(CH)", "XYZ Tour 2026" (a year alone is not a date), "Zusatzshow", numbers in band
+# names ("Blink-182", "Sum 41", "The 1975"). Removed: a status, date or time that stands at the start or
+# end of the title or in its own part between separators ("Band | 12.12. | 20:00 Uhr | AUSVERKAUFT").
+TITLE_STATUS_EXTRA = ("neues datum", "new date", "nouvelle date", "nuova data", "verlegt", "sold-out", "soldout",
+                      "fast ausverkauft", "almost sold out", "letzte tickets", "wenige tickets", "few tickets left",
+                      "last tickets", "warteliste", "waitlist", "restkarten")
+_TITLE_STATUS_ALT = "|".join(sorted({re.escape(w) for w in (*TITLE_STATUS_EXTRA, *(w for ws in STATUS_KEYWORDS.values() for w in ws))},
+                                    key=len, reverse=True))
+WEEKDAYS = ("montag", "dienstag", "mittwoch", "donnerstag", "freitag", "samstag", "sonntag", "mo", "di", "mi", "do",
+            "fr", "sa", "so", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "mon",
+            "tue", "tues", "wed", "thu", "thur", "thurs", "fri", "sat", "sun", "lundi", "mardi", "mercredi", "jeudi",
+            "vendredi", "samedi", "dimanche", "lun", "mar", "mer", "jeu", "ven", "sam", "dim", "lunedì", "martedì",
+            "mercoledì", "giovedì", "venerdì", "sabato", "domenica", "gio")
+_WEEKDAY_ALT = "|".join(sorted(map(re.escape, WEEKDAYS), key=len, reverse=True))
+# words that only go with a date or time: "Doors 19:00", "Beginn: 20 Uhr", "verschoben auf 12.3."
+TITLE_TIME_WORDS = ("doors", "door", "türöffnung", "türe", "tür", "einlass", "beginn", "begin", "start", "show",
+                    "showtime", "konzertbeginn", "ab", "um", "am", "auf", "on", "uhr", "portes", "ouverture", "début",
+                    "inizio", "apertura", "le", "il", "h")
+_TITLE_WORD_ALT = "|".join(sorted(map(re.escape, (*TITLE_TIME_WORDS, *WEEKDAYS)), key=len, reverse=True))
+# month names that are also words in titles ("DJ Set 2", "Mag 3", "Mar 5") are not stripped from titles
+_TITLE_MONTH_ALT = "|".join(sorted((re.escape(m) for m in _MONTH_LOOKUP if m not in WORD_MONTHS | WEEKDAY_MONTHS),
+                                   key=len, reverse=True))
+_TITLE_DATE = (rf"(?:(?:{_WEEKDAY_ALT})\.?,?\s*)?(?:"
+               rf"\d{{4}}-\d{{1,2}}-\d{{1,2}}"                                          # 2026-12-12
+               rf"|\d{{1,2}}\.\s?(?:[-–]\s?\d{{1,2}}\.\s?)?\d{{1,2}}\.(?:\s?\d{{4}}|\d{{2}}(?!\d))?"   # 12.12. / 12.–13.12.2026
+               rf"|\d{{1,2}}/\d{{1,2}}/(?:\d{{4}}|\d{{2}})"                            # 12/12/2026
+               rf"|\d{{1,2}}(?:\.|er|st|nd|rd|th)?\s*(?:de\s+)?(?:{_TITLE_MONTH_ALT})\b\.?(?:,?\s*\d{{4}})?"  # 12. Dezember 2026
+               rf"|(?:{_TITLE_MONTH_ALT})\b\.?\s+\d{{1,2}}(?:st|nd|rd|th)?\b(?:,?\s*\d{{4}})?"  # Dec 12, 2026
+               rf")(?!\d)(?!:\d)")
+_TITLE_TIME = (r"(?<![\d.])(?<!\d:)(?:\d{1,2}[:.]\d{2}(?:\s*[ap]\.?m\b\.?)?(?:\s*uhr\b)?"
+               r"|\d{1,2}h\d{2}\b|(?:1[2-9]|2[0-3])h\b|\d{1,2}\s*uhr\b|\d{1,2}\s*[ap]\.?m\b\.?)")
+RE_TITLE_NOISE = re.compile(rf"{_TITLE_DATE}|{_TITLE_TIME}|(?<!\w)(?:{_TITLE_STATUS_ALT})(?!\w)", re.I)
+RE_TITLE_DATETIME = re.compile(rf"{_TITLE_DATE}|{_TITLE_TIME}", re.I)
+RE_TITLE_WORDS_ONLY = re.compile(rf"^(?:[\s\W]*(?:{_TITLE_WORD_ALT})(?!\w))*[\s\W]*$", re.I)
+# separators between parts of a title; a plain "-" only with spaces around it ("Wu-Tang" stays whole)
+RE_TITLE_SEP = re.compile(r"(\s*(?:[|/·•–—()\[\]]|\s-\s|:\s|,\s)\s*)")
+# glued to the start/end without a separator, a status only counts in capitals ("Band AUSVERKAUFT", not "Sold-Out Records")
+_TITLE_STATUS_UPPER = "|".join(sorted({w.upper() for w in _TITLE_STATUS_ALT.split("|")}, key=len, reverse=True))
+_NOISE_EDGE = (rf"(?:(?:{_TITLE_WORD_ALT})\.?:?\s+)*(?:{_TITLE_DATE}|{_TITLE_TIME}|\x00\d+\x00"
+               rf"|(?-i:(?<!\w)(?:{_TITLE_STATUS_UPPER})(?!\w)))[\s!.*:,]*")
+# also after a separator: "– 22:00 Band" (left over once the date before it is gone), "Band –20:00"
+RE_TITLE_LEAD = re.compile(rf"^[\s|/·•–—,:!*-]*(?:{_NOISE_EDGE}(?:[\s|/·•–—,:-]*))+(?=\S)", re.I)
+RE_TITLE_TAIL = re.compile(rf"(?<=\S)(?:\s+|\s*[|/·•–—,:-]\s*)(?:{_NOISE_EDGE}(?:[\s|/·•–—,:-]*))+$", re.I)
+
+
+def _noise_part(part: str, title_has_datetime: bool) -> bool:
+    """A part of the title that is only a status, date or time (with words like "Doors", "Fr", "ab")."""
+    rest, found = RE_TITLE_NOISE.subn(" ", re.sub(r"\x00\d+\x00", " \x01 ", part))
+    found += rest.count("\x01")
+    rest = rest.replace("\x01", " ")
+    if found:
+        return bool(RE_TITLE_WORDS_ONLY.match(rest))
+    return title_has_datetime and bool(part.strip()) and bool(RE_TITLE_WORDS_ONLY.match(part)) \
+        and not part.strip().isdigit() and part.strip().lower() not in {"show"}
+
+
+def clean_title(title: str) -> str:
+    """'Sa 12.12. | Band (CH) – 20:00 Uhr – AUSVERKAUFT!' → 'Band (CH)'. Falls back to the input if nothing would be left."""
+    original = title
+    has_datetime = bool(RE_TITLE_DATETIME.search(title))
+    # dates can hold separators themselves ("Freitag, 5. Juni", "Dec 12, 2026", "12.–13.12."): hold them aside
+    dates: list[str] = []
+    def hold(m: re.Match) -> str:
+        dates.append(m.group(0))
+        return f"\x00{len(dates) - 1}\x00"
+    title = re.sub(_TITLE_DATE, hold, title, flags=re.I)
+    parts = RE_TITLE_SEP.split(title)
+    for i in range(0, len(parts), 2):  # even indexes are text, odd ones separators
+        if _noise_part(parts[i], has_datetime):
+            parts[i] = ""
+    title = "".join(parts)
+    for _ in range(3):  # "Band 20:00 AUSVERKAUFT" – noise glued to the start or end without a separator
+        title = RE_TITLE_TAIL.sub("", RE_TITLE_LEAD.sub("", title))
+    # tidy up what the removed parts left behind
+    for _ in range(4):
+        title = re.sub(r"\(\s*[|/·•–—,:\s-]*\)|\[\s*[|/·•–—,:\s-]*\]", "", title)   # "()" "( – )"
+        title = re.sub(r"\(\s*[|/·•–—,:-]+\s*", "(", title)
+        title = re.sub(r"\s*[|/·•–—,:-]+\s*\)", ")", title)
+        title = re.sub(r"\s*([|/·•–—]|\s-\s|:\s|,\s)(?:\s*(?:[|/·•–—]|\s-\s|:\s|,\s|-))+\s*",
+                       lambda m: f"{m.group(1).strip()} " if m.group(1).strip() in ":," else f" {m.group(1).strip()} ", title)
+        title = re.sub(r"^[\s|/·•–—,:!*-]+|[\s|/·•–—,:(\[-]+$", "", title)
+    title = " ".join(title.split())
+    title = re.sub(r"\x00(\d+)\x00", lambda m: dates[int(m.group(1))], title)  # dates inside the actual title stay
+    if not re.search(r"\w", title):
+        return original
+    if title != original:
+        log.debug("title cleaned: %r → %r", original, title)
+    return title
+
+
 def strip_status(title: str) -> str:
     """"ABGESAGT: Band XY" / "Band XY (postponed)" / "Band XY – AUSVERKAUFT!" → "Band XY"
     (the status goes into the status field)."""
@@ -1043,7 +1134,7 @@ def finalize(rec: dict[str, str], venue_name: str, ignore_genres: Iterable[str] 
     time_from_date = time_from_iso(date_raw) if RE_ISO_TIME.search(date_raw) else (find_time(date_raw) or (None,))[0]
     return {
         "venue_name": venue_name,
-        "title": strip_status(title) or None,
+        "title": clean_title(strip_status(title)) or None,
         "description": rec.get("description") or None,
         "image_url": unwrap_image_service(rec.get("image_url", "")) or None,
         "event_link": rec.get("event_link") or None,
