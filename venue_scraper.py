@@ -133,7 +133,7 @@ BROWSER_HEADERS = {
 
 
 
-VENUE_OPTIONS = ("name", "url", "selectors", "javascript", "detail", "fetch_options", "next_page", "max_pages", "images", "ignore_genres", "post_more", "only")
+VENUE_OPTIONS = ("name", "url", "selectors", "javascript", "detail", "fetch_options", "next_page", "max_pages", "images", "ignore_genres", "post_more", "only", "chronological")
 SPEC_OPTIONS = ("css", "attr", "regex", "join")  # keys of a selector written as { css = …, regex = …, join = … }
 
 # image_url is the only field a venue can switch off (images = false)
@@ -187,6 +187,8 @@ def load_venues(path: Path) -> list[dict[str, Any]]:
             raise ValueError(f"[{label}] 'ignore_genres' must be a list of strings, e.g. ignore_genres = [\"Lesung\"]")
         if not isinstance(venue.get("images", True), bool):
             raise ValueError(f"[{label}] 'images' must be true or false")
+        if not isinstance(venue.get("chronological", False), bool):
+            raise ValueError(f"[{label}] 'chronological' must be true or false")
         if not isinstance(venue.get("only", ""), str):
             raise ValueError(f"[{label}] 'only' must be a regex string, e.g. only = \"KONZERT\"")
         if "selectors" in venue:
@@ -465,11 +467,17 @@ def detect_status(*texts: str | None) -> str | None:
 _STATUS_ALT = "|".join(re.escape(w) for words in STATUS_KEYWORDS.values() for w in words)
 RE_STATUS_PREFIX = re.compile(rf"^[\s*!+\[(]*(?:{_STATUS_ALT})[\s*!:\])–-]*", re.I)
 RE_STATUS_SUFFIX = re.compile(rf"[\s–-]*[(\[]\s*(?:{_STATUS_ALT})\s*[)\]]\s*$", re.I)
+# "Band XY – VERSCHOBEN", "Band XY - sold out!", "Band XY – Zusatzshow / AUSVERKAUFT!" (→ "… – Zusatzshow"):
+# a status word after a dash, slash, bar or colon at the end. A plain "-" needs a space before it,
+# so a hyphenated name stays whole.
+RE_STATUS_DASH = re.compile(rf"(?:(?:\s+[-/|]|\s*[–—:,])\s*(?:{_STATUS_ALT})[\s!.*]*)+$", re.I)
 
 
 def strip_status(title: str) -> str:
-    """"ABGESAGT: Band XY" / "Band XY (postponed)" → "Band XY" (the status goes into the status field)."""
-    stripped = RE_STATUS_SUFFIX.sub("", RE_STATUS_PREFIX.sub("", title)).strip()
+    """"ABGESAGT: Band XY" / "Band XY (postponed)" / "Band XY – AUSVERKAUFT!" → "Band XY"
+    (the status goes into the status field)."""
+    stripped = RE_STATUS_PREFIX.sub("", title)
+    stripped = RE_STATUS_DASH.sub("", RE_STATUS_SUFFIX.sub("", stripped)).strip()
     return stripped or title
 
 
@@ -894,6 +902,7 @@ class ScrapeInfo:
     detail_errors: int = 0
     detail_known: int = 0  # detail pages not loaded: the concert is known (see DETAIL_RECHECK_DAYS)
     untitled: int = 0  # event blocks skipped because no title was found
+    past: int = 0  # events dated before today: not saved (see drop_past)
 
 
 def extract_from_containers(
@@ -1158,6 +1167,21 @@ def log_detail(label: str, value: str) -> None:
     log.info("    %s %s", paint(f"{label:<8}", "dim"), value)
 
 
+# Some venues keep concerts on their page after the date. Those are not saved: purge_past_events.py
+# deletes them (and their pictures), and saving them again every morning would only re-upload them.
+EVENT_TIMEZONE = "Europe/Zurich"  # decides what "today" is
+
+
+def drop_past(events: list[dict[str, Any]], info: ScrapeInfo) -> list[dict[str, Any]]:
+    """The events from today on; undated ones are kept."""
+    from zoneinfo import ZoneInfo
+
+    today = datetime.now(ZoneInfo(EVENT_TIMEZONE)).date().isoformat()
+    kept = [e for e in events if not e.get("date") or str(e["date"]) >= today]
+    info.past = len(events) - len(kept)
+    return kept
+
+
 def log_venue_result(venue: dict[str, Any], events: list[dict], info: ScrapeInfo, seconds: float) -> None:
     """One result line per venue plus details: missing fields, detected selector."""
     parts = [info.method, "browser" if venue.get("javascript") else "", plural(info.pages, "page")]
@@ -1166,8 +1190,10 @@ def log_venue_result(venue: dict[str, Any], events: list[dict], info: ScrapeInfo
         known = f", {info.detail_known} known" if info.detail_known else ""
         parts.append(plural(info.detail_pages, "detail page") + failed + known)
     parts.append(f"{seconds:.1f} s")
-    mark = paint("✓", "green") if events else paint("✗", "red")
+    mark = paint("✓", "green") if events or info.past else paint("✗", "red")
     log.info("  %s %s  %s", mark, paint(plural(len(events), "event"), "bold"), paint(" · ".join(p for p in parts if p), "dim"))
+    if info.past:
+        log_detail("skipped", f"{plural(info.past, 'past event')} (date before today)")
     if not events:
         return
     tracked = FIELDS if wants_images(venue) else NO_IMAGE_FIELDS
@@ -1248,6 +1274,39 @@ def load_more(venue: dict[str, Any], page: Selector, fetcher: Fetcher, ex: Extra
             break
         records += extract_from_containers(fragment_page, containers, venue.get("selectors") or {}, ex, fields)
     return records
+
+
+CHRONOLOGICAL_TOLERANCE_DAYS = 31  # a date this much before the previous one still counts as unsorted, not as next year
+
+
+def chronological_years(records: list[dict[str, str]]) -> dict[int, str]:
+    """{id(rec): corrected date} for a venue whose page lists the concerts in date order (chronological = true).
+
+    Dates without a year ("11.12.") are guessed as the next occurrence – wrong for a program that runs
+    longer than a year (Volkshaus: "DEZEMBER 2027" is only a heading, outside the event). In a sorted
+    list a date can't fall back: if it is before the previous concert, it is a year later.
+    Dates with a year on the page (or in a datetime attribute) are never changed."""
+    fixed: dict[int, str] = {}
+    previous: date | None = None
+    for rec in records:
+        machine, raw = rec.get("_dt", "") or "", rec.get("date", "") or ""
+        iso = parse_date(machine) or parse_date(raw)
+        if not iso:
+            continue
+        day = date.fromisoformat(iso)
+        has_year = bool(parse_date(machine)) or bool(RE_YEAR.search(raw))
+        if not has_year and previous is not None:
+            moved = day
+            while moved < previous - timedelta(days=CHRONOLOGICAL_TOLERANCE_DAYS):
+                try:
+                    moved = moved.replace(year=moved.year + 1)
+                except ValueError:  # 29 February
+                    break
+            if moved != day:
+                fixed[id(rec)] = moved.isoformat()
+                day = moved
+        previous = day
+    return fixed
 
 
 def detail_is_fresh(stored: dict[str, Any]) -> bool:
@@ -1367,12 +1426,15 @@ def scrape_venue(venue: dict[str, Any], fetcher: Fetcher, info: ScrapeInfo,
     events, keys = [], set()
     only = venue.get("only")
     detail_fields = set(venue["detail"]) if isinstance(venue.get("detail"), dict) else set()
+    year_fix = chronological_years(records) if venue.get("chronological") else {}
     for rec in records:
         stored = stored_of.get(id(rec))
         values = [*rec.values(), *(stored.values() if stored and id(rec) not in checked_now else ())]
         if only and not any(re.search(only, str(v), re.I) for v in values if v):
             continue
         event = finalize(rec, venue["name"], venue.get("ignore_genres", ()))
+        if id(rec) in year_fix:
+            event["date"] = year_fix[id(rec)]
         if id(rec) in checked_now:
             event["detail_checked_at"] = now
         elif stored:  # detail page skipped (or it failed): what it gave last time
@@ -1465,6 +1527,88 @@ def event_fingerprint(event: dict[str, Any]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def load_existing_rows(client: Any, venues: list[str]) -> dict[str, list[dict[str, Any]]] | None:
+    """{venue: [{id, fingerprint, event_link, date, is_active}, …]} – None if it can't be read
+    (then nothing is deactivated this run, to be safe)."""
+    found: dict[str, list[dict[str, Any]]] = {v: [] for v in venues}
+    if not venues:
+        return found
+    try:
+        start, page = 0, 1000  # PostgREST returns at most 1000 rows per request
+        while True:
+            rows = (client.table(SUPABASE_TABLE)
+                          .select("id,venue_name,fingerprint,event_link,date,is_active")
+                          .in_("venue_name", venues)
+                          .order("id")
+                          .range(start, start + page - 1)
+                          .execute()).data or []
+            for row in rows:
+                found.setdefault(row["venue_name"], []).append(row)
+            if len(rows) < page:
+                return found
+            start += page
+    except Exception as exc:
+        log.warning("Supabase: could not read the existing events (%s) – nothing is deactivated this run.", exc)
+        return None
+
+
+def match_moved_rows(rows: list[dict[str, Any]], stored: list[dict[str, Any]]) -> list[tuple[Any, str]]:
+    """[(id of an existing row, new fingerprint)] for concerts whose title or date changed at the venue.
+
+    Matched by the event link, and only when it is unambiguous:
+    - same link and same date, exactly one such new concert and one such row → title changed
+    - same link, exactly one new concert and one current row with it → date changed (postponed)
+    A link several concerts share (a series, a generic program link) only matches by date. Without a
+    clear match the concert gets a new row – better than merging two concerts into one.
+    """
+    known = {r["fingerprint"] for r in stored}
+    new_rows = [r for r in rows if r["fingerprint"] not in known and r.get("event_link")]
+    if not new_rows:
+        return []
+    today = date.today().isoformat()
+    claimed = {r["fingerprint"] for r in rows}  # rows matched by fingerprint stay with their concert
+    free = [r for r in stored if r["fingerprint"] not in claimed and r.get("event_link")
+            and (r.get("is_active") or str(r.get("date") or "") >= today)]
+    by_link: dict[str, list[dict[str, Any]]] = {}
+    for r in free:
+        by_link.setdefault(r["event_link"], []).append(r)
+    run_by_link = Counter(r["event_link"] for r in rows if r.get("event_link"))
+    run_by_link_date = Counter((r["event_link"], r.get("date")) for r in rows if r.get("event_link"))
+
+    matches: list[tuple[Any, str]] = []
+    used: set[Any] = set()
+    for row in new_rows:
+        link, day = row["event_link"], row.get("date")
+        candidates = [r for r in by_link.get(link, []) if r["id"] not in used]
+        same_day = [r for r in candidates if str(r.get("date")) == str(day)]
+        if len(same_day) == 1 and run_by_link_date[(link, day)] == 1:
+            match = same_day[0]
+        elif not same_day and len(candidates) == 1 and run_by_link[link] == 1:
+            match = candidates[0]
+        else:
+            continue
+        used.add(match["id"])
+        matches.append((match["id"], row["fingerprint"]))
+    return matches
+
+
+# Don't deactivate when a venue suddenly gives far fewer concerts than it has active rows: that's
+# usually a changed website (selectors no longer match), not a program that shrank overnight.
+DEACTIVATE_MIN_SHARE = 0.5
+DEACTIVATE_CHECK_FROM = 6  # venues with fewer active rows than this are not checked
+
+
+def deactivation_blocked(found: int, stored: list[dict[str, Any]] | None) -> str | None:
+    if stored is None:
+        return "existing events could not be read"
+    active = sum(1 for r in stored if r.get("is_active"))
+    if found == 0 and active:
+        return f"0 events found, {active} active in Supabase – check the venue's selectors"
+    if active >= DEACTIVATE_CHECK_FROM and found < active * DEACTIVATE_MIN_SHARE:
+        return f"only {found} events found, {active} active in Supabase – check the venue's selectors"
+    return None
+
+
 def write_supabase(events: list[dict[str, Any]], scraped: set[str]) -> tuple[int, int, list[str]]:
     """Upserts the events of every successfully scraped venue, keyed by fingerprint.
 
@@ -1505,11 +1649,22 @@ def write_supabase(events: list[dict[str, Any]], scraped: set[str]) -> tuple[int
         log.info("  %s %s with identical venue/title/date merged before the Supabase upload",
                  paint("i", "red"), plural(merged, "duplicate event"))
 
-    upserted = deactivated = 0
+    existing = load_existing_rows(client, sorted(scraped))
+    upserted = deactivated = renamed = 0
     failed: list[str] = []
     for venue_name in sorted(scraped):
         rows = list(rows_by_venue.get(venue_name, {}).values())
+        stored = existing.get(venue_name) if existing is not None else None
         try:
+            # A concert whose title or date changed ("Bac" → "Bac – VERSCHOBEN", a new date) gets a new
+            # fingerprint. Its existing row (found by its link) takes the new fingerprint first, so the
+            # upsert updates that row: same id, favourites stay.
+            for row_id, fingerprint in match_moved_rows(rows, stored or []):
+                (client.table(SUPABASE_TABLE)
+                       .update({"fingerprint": fingerprint})
+                       .eq("id", row_id)
+                       .execute())
+                renamed += 1
             # rows with and without picture go in separate requests: one request has one column list
             groups = ([r for r in rows if "image_variants" in r], [r for r in rows if "image_variants" not in r])
             for group in groups:
@@ -1521,13 +1676,17 @@ def write_supabase(events: list[dict[str, Any]], scraped: set[str]) -> tuple[int
                            .upsert(batch, on_conflict="fingerprint", returning="minimal")
                            .execute())
 
-            # Everything of this venue not touched by the upsert above is no longer on the site.
+            upserted += len(rows)
+            # Everything of this venue not touched by the upsert above is no longer on the site –
+            # unless the venue suddenly gave far fewer concerts (a broken page, not a real program).
+            if why := deactivation_blocked(len(rows), stored):
+                log.warning("Supabase: %s – nothing deactivated: %s", venue_name, why)
+                continue
             response = (client.table(SUPABASE_TABLE)
                               .update({"is_active": False}, count="exact")
                               .eq("venue_name", venue_name)
                               .lt("last_seen_at", run_ts)
                               .execute())
-            upserted += len(rows)
             deactivated += getattr(response, "count", None) or 0
         except Exception as exc:  # a table/network error must not abort the whole run
             log.warning("Supabase: %s – %s", venue_name, exc)
@@ -1547,6 +1706,9 @@ def write_supabase(events: list[dict[str, Any]], scraped: set[str]) -> tuple[int
     except Exception as exc:
         log.warning("Supabase: could not remove the original picture links – %s", exc)
 
+    if renamed:
+        log.info("  %s %s kept their row (title or date changed at the venue)", paint("i", "red"),
+                 plural(renamed, "event"))
     log.info("  %s %s upserted, %s deactivated in Supabase table %r%s",
              paint("✓", "green"), plural(upserted, "event"), deactivated, SUPABASE_TABLE,
              f" ({plural(len(failed), 'venue')} failed)" if failed else "")
@@ -1973,7 +2135,8 @@ def main() -> int:
             log.info("%s  %s", paint(venue["name"], "bold"), paint(venue["url"], "dim"))
             info, start = ScrapeInfo(), time.monotonic()
             try:
-                events = scrape_venue(venue, fetcher, info, known)
+                found = scrape_venue(venue, fetcher, info, known)
+                events = drop_past(found, info)
             except Exception as exc:
                 seconds = time.monotonic() - start
                 log.error("failed after %.1f s: %s", seconds, exc)
@@ -1986,7 +2149,7 @@ def main() -> int:
             scraped.add(venue["name"])
             new_events += events
             results.append((venue["name"], len(events), seconds))
-            if not events:
+            if not found:  # a venue whose listed concerts are all over is not a problem
                 problems.append(venue["name"])
 
     if args.no_images:
