@@ -1,7 +1,6 @@
 [[venue]]
-name = "Café Kairo"
+name = "kairo"
 url = "https://www.cafe-kairo.ch/programm"
-
 [venue.selectors]
 event = "article.content_block[id^='kultur_']"
 title = "div.text h2"
@@ -13,26 +12,28 @@ time = { css = "div.image > p:first-child", regex = '\d{4}\s*(.+)$' }
 genre = { css = "div.text h2 + p", regex = '\s[–-]\s(.+)$' }
 
 
-# No selectors: everything is detected automatically
 [[venue]]
-name = "Konzerthaus Schüür"
+name = "schuur"
 url = "https://www.schuur.ch/programm"
 
+
 [[venue]]
-name = "cave12"
+name = "cave"
 url = "https://www.cave12.org/"
 images = false
 
+
 [[venue]]
-name = "KIFF Aarau"
+name = "kiff"
 url = "https://www.kiff.ch/programm?type=konzert"
 [venue.detail]
 description = "section.EventPage__MainContent div.block-type-text p"
 genre = "section.EventPage__Tags button[data-filter-url*='f_genre'] .capsule"
 time = "section.EventPage__InfoBox dl"
 
+
 [[venue]]
-name = "Dynamo"
+name = "dynamo"
 url = "https://www.dynamo.ch/events-kurse?type=event&categories=20"
 javascript = true
 [venue.selectors]
@@ -43,7 +44,7 @@ description = "section#beschreibung div.prose p"
 
 
 [[venue]]
-name = "Bogen F"
+name = "bogenf"
 url = "https://www.bogenf.ch/konzerte"
 [venue.selectors]
 event = ".upcoming-list-item a"
@@ -57,7 +58,7 @@ description = ".band-content-desc .js-text p"
 
 
 [[venue]]
-name = "Bad Bonn"
+name = "badbonn"
 url = "https://club.badbonn.ch/"
 images = false
 [venue.selectors]
@@ -68,8 +69,9 @@ time = "::attr(data-time)"
 [venue.detail]
 description = ".text-black p"
 
+
 [[venue]]
-name = "Musikzentrum Sedel"
+name = "sedel"
 url = "https://www.sedel.ch/club"
 [venue.selectors]
 event = "#block-views-block-programmvorschau-block-1 li"
@@ -82,4 +84,35 @@ description = ".field-node--body .field-item p"
 genre = ".field-name-field-stil-taxo .field-item"
 
 
+[[venue]]
+name = "xtra"
+url = "https://x-tra.ch/de/programm/konzerte/"
+[venue.selectors]
+event = ".events ul.tile li"
+title = "h2"
+date = { css = "h3", regex = '(\d{2}\.\d{2}\.\d{2})' }
+event_link = "a::attr(href)"
+status = ".tag"
+[venue.post_more]
+action = "column_events_load_more"
+item = "li"
+max = 15
+[venue.detail]
+# background-image on .image → picked up by image_url(); og:image is the same flyer as fallback
+image_url = ".image"
+description = { css = ".content p", regex = '(.+)' }
+genre = { css = "ul.info li", regex = 'Musikstil\s*[:·]?\s*(.+)' }
+title = { css = ".featured .text h2, .event .left .support", join = " & ", regex = '^(?:Support\s*[:–-]?\s*)?(.+)$' }
 
+[[venue]]
+name = "volkshaus"
+url = "https://www.volkshaus.ch/veranstaltungen"
+javascript = true
+only = '^KONZERT$'
+chronological = true  # program runs into the next years; the year is only in the month headings
+[venue.selectors]
+event = ".event-item"
+title = { css = 'span[class*="4.25rem"]', regex = '^(?!(?:MO|DI|MI|DO|FR|SA|SO)$)(.+)$' }
+genre = { css = "div.flex.flex-col > span", regex = '^(.+?)\s+\d{1,2}[:.]\d{2}\s*Uhr' }
+time  = { css = "div.flex.flex-col > span", regex = '(\d{1,2}[:.]\d{2})\s*Uhr' }
+status = ".text-red"
