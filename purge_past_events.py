@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Delete past events from the Supabase `eventstwo` table and their images from Cloudflare R2.
+"""Delete past events from the Supabase `music_events` table and their images from Cloudflare R2.
 
 Safety model
 ------------
-* A row is deleted only when its `date` is on or before the cutoff AND it has not been touched
-  by a scrape for --grace-hours (default 24), so a scrape that just ran keeps its rows.
+* A row is deleted when its `date` is before today (Swiss time) – whether or not the venue still
+  lists it. last_seen_at plays no part: the scraper refreshes it for every event it finds, past
+  ones included, so it says nothing about whether a concert is over.
 * R2 objects are deleted before the rows. If an object delete fails, the affected rows stay,
   so the next run retries instead of leaving rows that point at missing images.
 * Objects still referenced by a surviving row are never deleted: keys are content-addressed,
@@ -18,7 +19,7 @@ Usage
     python purge_past_events.py --dry-run                 # what would happen?
     python purge_past_events.py --dry-run --verbose
     python purge_past_events.py --yes                     # nightly job
-    python purge_past_events.py --days 7 --yes            # keep a week of history
+    python purge_past_events.py --days 7 --yes            # keep the last 7 days too
     python purge_past_events.py --rows-only --yes         # DB only, images left alone
     python purge_past_events.py --orphans --dry-run       # unreferenced R2 objects
 
@@ -234,8 +235,9 @@ def delete_rows(db, table, rows, public, failed_keys):
     for start in range(0, len(ids), ROW_DELETE_CHUNK):
         chunk = ids[start : start + ROW_DELETE_CHUNK]
         try:
-            # .select("id") makes PostgREST return the deleted rows – the only proof they were deleted
-            response = db.table(table).delete().in_("id", chunk).select("id").execute()
+            # delete() already returns the deleted rows (Prefer: return=representation, supabase-py's
+            # default) – the only proof they were deleted; no .select() needed after it
+            response = db.table(table).delete().in_("id", chunk).execute()
             deleted = len(response.data or [])
             removed += deleted
             if deleted < len(chunk):
@@ -332,16 +334,14 @@ def main(argv: list[str] | None = None) -> int:
         description="Delete past events from Supabase and their images from Cloudflare R2.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--days", type=int, default=int(os.environ.get("PURGE_AFTER_DAYS", "1")),
-                        help="keep events this many days past their date; delete everything older")
-    parser.add_argument("--grace-hours", type=float, default=24.0,
-                        help="only purge rows whose last_seen_at is older than this")
+    parser.add_argument("--days", type=int, default=int(os.environ.get("PURGE_AFTER_DAYS", "0")),
+                        help="also keep events of the last N days; 0 = delete everything before today")
     parser.add_argument("--max-fraction", type=float, default=0.2,
                         help="refuse to delete more than this share of the table")
     parser.add_argument("--max-events", type=int, default=5000,
                         help="refuse to delete more than this many events in one run")
-    parser.add_argument("--tz", default=os.environ.get("PURGE_TZ", "Atlantic/Reykjavik"),
-                        help="timezone the event dates are in")
+    parser.add_argument("--tz", default=os.environ.get("PURGE_TZ", "Europe/Zurich"),
+                        help="timezone that decides what 'today' is")
     parser.add_argument("--table", default=os.environ.get("SUPABASE_TABLE", "music_events"))
     parser.add_argument("--env-file", type=Path, default=None, help="extra .env file to load")
     parser.add_argument("--dry-run", action="store_true", help="list what would be deleted, change nothing")
@@ -384,18 +384,19 @@ def main(argv: list[str] | None = None) -> int:
         return sweep_orphans(s3, bucket, public, db, args.table, args.dry_run,
                              args.orphan_min_age_hours, args.force, args.yes)
 
+    if args.days < 0:
+        log.error("✗ --days must be 0 or more")
+        return 1
     today = datetime.now(tz).date()
     cutoff = (today - timedelta(days=args.days)).isoformat()
-    min_last_seen = (datetime.now(timezone.utc) - timedelta(hours=args.grace_hours)).isoformat()
 
-    log.info("Cutoff: events with date <= %s (today %s, --days %d, tz %s)",
+    log.info("Cutoff: events with date < %s (today %s, --days %d, tz %s)",
              cutoff, today.isoformat(), args.days, args.tz)
-    log.info("Grace:  rows last seen before %s are eligible", min_last_seen)
 
     expired = select_all(
         db, args.table,
         "id,title,venue_name,date,image_url,image_variants",
-        filters=lambda q: q.lte("date", cutoff).lt("last_seen_at", min_last_seen),
+        filters=lambda q: q.lt("date", cutoff),
     )
     if not expired:
         log.info("  %s nothing to purge", paint("·", "bright_black"))
