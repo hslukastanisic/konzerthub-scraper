@@ -9,6 +9,7 @@ import re
 import sys
 import time
 import tomllib
+import urllib.request
 import hashlib
 import unicodedata
 import io
@@ -72,6 +73,105 @@ def load_env_file(path: Path = ENV_FILE) -> bool:
 
 
 ENV_FILE_FOUND = load_env_file()
+
+# ============================================================================
+# Discord: one short message per run (DISCORD_WEBHOOK_URL in .env; empty = off).
+# On any problem (a venue failed or found nothing, Supabase failed, crash) it pings @everyone.
+# ============================================================================
+
+DISCORD_WEBHOOK_ENV = "DISCORD_WEBHOOK_URL"
+# what write_supabase() found out, for the message
+SUPABASE_REPORT: dict[str, Any] = {"new": [], "upserted": 0, "deactivated": 0, "renamed": 0, "failed": [], "skipped": ""}
+
+
+class WarningCollector(logging.Handler):
+    """Keeps every warning and error of the run (without colours) for the Discord message."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        text = re.sub(r"\033\[[0-9;]*m", "", record.getMessage()).strip()
+        if text and text not in self.messages:
+            self.messages.append(text)
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _lines(items: list[str], limit: int) -> str:
+    """Joins lines up to Discord's field limit; the rest as "… and N more"."""
+    out: list[str] = []
+    for i, item in enumerate(items):
+        rest = len(items) - i
+        line = _clip(item, 200)
+        if len("\n".join(out + [line])) > limit - 20:
+            out.append(f"… and {rest} more")
+            break
+        out.append(line)
+    return "\n".join(out) or "–"
+
+
+def notify_discord(results: list[tuple[str, int | None, float]], errors: dict[str, str],
+                   warnings: list[str], seconds: float, started: datetime, note: str = "") -> None:
+    """Posts the run's summary to Discord: venues with events and times, new concerts,
+    Supabase changes, errors and warnings. Never makes the run fail."""
+    url = (os.environ.get(DISCORD_WEBHOOK_ENV) or "").strip()
+    if not url:
+        return
+    failed = [name for name, count, _ in results if count is None]
+    empty = [name for name, count, _ in results if count == 0]
+    crashed = bool(note)
+    ok = not failed and not empty and not crashed and not SUPABASE_REPORT["failed"]
+    total = sum(count or 0 for _, count, _ in results)
+    succeeded = len(results) - len(failed)
+
+    venues = []
+    for name, count, venue_seconds in results:
+        if count is None:
+            venues.append(f"✗ **{name}** – failed ({venue_seconds:.1f} s): {_clip(errors.get(name, ''), 120)}")
+        else:
+            venues.append(f"{'✓' if count else '⚠'} **{name}** – {plural(count, 'event')} · {venue_seconds:.1f} s")
+
+    sb = SUPABASE_REPORT
+    supabase = (sb["skipped"] or
+                f"{sb['upserted']} saved · {len(sb['new'])} new · {sb['deactivated']} deactivated"
+                + (f" · {sb['renamed']} renamed" if sb["renamed"] else "")
+                + (f"\n✗ failed: {', '.join(sb['failed'])}" if sb["failed"] else ""))
+
+    fields = [
+        {"name": "Venues", "value": _lines(venues, 1024)},
+        {"name": "Supabase", "value": _clip(supabase, 1024)},
+    ]
+    if sb["new"]:
+        fields.append({"name": f"New concerts ({len(sb['new'])})", "value": _lines(sb["new"], 1024)})
+    if note:
+        fields.append({"name": "Crash", "value": _clip(note, 1024)})
+    if warnings:
+        fields.append({"name": f"Warnings & errors ({len(warnings)})", "value": _lines(warnings, 1024)})
+
+    embed = {
+        "title": ("✓ Scraper run ok" if ok else "✗ Scraper run crashed" if crashed else "⚠ Scraper run with problems"),
+        "description": (f"**{plural(total, 'event')}** from {succeeded} of {plural(len(results), 'venue')} "
+                        f"in {seconds:.0f} s · started {started.strftime('%d.%m.%Y %H:%M')}"),
+        "color": 0x2E9E5B if ok else 0xC4321B if (failed or crashed) else 0xE8A317,
+        "fields": fields,
+    }
+    payload: dict[str, Any] = {"username": "uftakt scraper", "embeds": [embed]}
+    if not ok:  # any problem: ping everyone
+        payload |= {"content": "@everyone", "allowed_mentions": {"parse": ["everyone"]}}
+    body = json.dumps(payload).encode()
+    request = urllib.request.Request(url, data=body, method="POST", headers={
+        "Content-Type": "application/json",
+        "User-Agent": "uftakt-scraper (discord webhook)",  # Discord refuses Python's default agent
+    })
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            response.read()
+    except Exception as exc:
+        log.warning("Discord: could not send the run summary – %s", exc)
 
 
 # Order matters: if both appear in the text, "cancelled" wins
@@ -683,6 +783,9 @@ class Extractor:
         self.saved: set[str] = set()
         self.matched: set[str] = set()
         self.relocated: set[str] = set()
+        # False while extracting from a load-more fragment: it is parsed without Scrapling's
+        # adaptive storage (relocating there raises), and a field missing in one batch is normal
+        self.relocate = True
 
     def _remember(self, node: Selector, ident: str) -> None:
         self.matched.add(ident)
@@ -713,7 +816,7 @@ class Extractor:
         if hits := list(page.css(css)):
             self._remember(hits[0], ident)
             return hits
-        if not page.retrieve(ident):
+        if not self.relocate or not page.retrieve(ident):
             return []
         if (first := self._relocate(page, css, ident)) is None:
             return []
@@ -731,7 +834,7 @@ class Extractor:
         if first := next((h[0] for h in hits if h), None):
             self._remember(first, ident)
             return hits
-        if not containers or not page.retrieve(ident):
+        if not self.relocate or not containers or not page.retrieve(ident):
             return hits
         # Relocate on the whole page: the best match lies in the event whose element was saved
         if (best := self._relocate(page, css, ident)) is not None:
@@ -755,7 +858,7 @@ class Extractor:
         if hits := list(page.css(css)):
             self._remember(hits[0], ident)
             return hits
-        if ident in self.matched or not page.retrieve(ident):
+        if not self.relocate or ident in self.matched or not page.retrieve(ident):
             return []  # already matched in this run → the field is simply missing on this page
         if (hit := self._relocate(page, css, ident)) is None:
             return []
@@ -1363,7 +1466,11 @@ def load_more(venue: dict[str, Any], page: Selector, fetcher: Fetcher, ex: Extra
         containers = fragment_page.css(f"#more {item}")
         if not containers:
             break
-        records += extract_from_containers(fragment_page, containers, venue.get("selectors") or {}, ex, fields)
+        ex.relocate = False
+        try:
+            records += extract_from_containers(fragment_page, containers, venue.get("selectors") or {}, ex, fields)
+        finally:
+            ex.relocate = True
     return records
 
 
@@ -1713,11 +1820,13 @@ def write_supabase(events: list[dict[str, Any]], scraped: set[str]) -> tuple[int
     if credentials is None:
         source = f"read {ENV_FILE.name}" if ENV_FILE_FOUND else f"no {ENV_FILE.name} next to the script and no environment variables"
         log.warning("SUPABASE_URL / SUPABASE_KEY not set (%s) – skipping Supabase, only writing %s.", source, OUTPUT_FILE.name)
+        SUPABASE_REPORT["skipped"] = "skipped (no SUPABASE_URL / SUPABASE_KEY)"
         return 0, 0, []
     try:
         from supabase import create_client
     except ImportError:
         log.warning("supabase-py is not installed (pip install supabase) – skipping Supabase.")
+        SUPABASE_REPORT["skipped"] = "skipped (supabase-py not installed)"
         return 0, 0, []
 
     client = create_client(*credentials)
@@ -1750,7 +1859,13 @@ def write_supabase(events: list[dict[str, Any]], scraped: set[str]) -> tuple[int
             # A concert whose title or date changed ("Bac" → "Bac – VERSCHOBEN", a new date) gets a new
             # fingerprint. Its existing row (found by its link) takes the new fingerprint first, so the
             # upsert updates that row: same id, favourites stay.
-            for row_id, fingerprint in match_moved_rows(rows, stored or []):
+            moved = match_moved_rows(rows, stored or [])
+            # for the Discord message: rows that get no existing row are new concerts
+            if stored is not None:
+                known_fps = {r["fingerprint"] for r in stored} | {fp for _, fp in moved}
+                SUPABASE_REPORT["new"] += [f"{r.get('date') or '?'} · {venue_name} · {r.get('title') or '?'}"
+                                           for r in rows if r["fingerprint"] not in known_fps]
+            for row_id, fingerprint in moved:
                 (client.table(SUPABASE_TABLE)
                        .update({"fingerprint": fingerprint})
                        .eq("id", row_id)
@@ -1803,6 +1918,7 @@ def write_supabase(events: list[dict[str, Any]], scraped: set[str]) -> tuple[int
     log.info("  %s %s upserted, %s deactivated in Supabase table %r%s",
              paint("✓", "green"), plural(upserted, "event"), deactivated, SUPABASE_TABLE,
              f" ({plural(len(failed), 'venue')} failed)" if failed else "")
+    SUPABASE_REPORT.update(upserted=upserted, deactivated=deactivated, renamed=renamed, failed=failed)
     return upserted, deactivated, failed
 
 # ============================================================================
@@ -2192,6 +2308,7 @@ def main() -> int:
     args = parser.parse_args()
 
     setup_logging(args.debug)
+    log.addHandler(collector := WarningCollector())
     try:
         configured = load_venues(args.config)
     except (OSError, ValueError) as exc:  # also covers TOML syntax errors (with line number)
@@ -2213,11 +2330,23 @@ def main() -> int:
     count = plural(len(venues), "venue") if len(venues) == len(configured) else f"{len(venues)} of {len(configured)} venues"
     log.info(paint(f"Venue Scraper · {time.strftime('%Y-%m-%d %H:%M')} · {count} from {args.config.name}", "bold"))
 
-    new_events: list[dict] = []
-    scraped: set[str] = set()
     problems: list[str] = []
     results: list[tuple[str, int | None, float]] = []  # (venue, number of events or None if failed, seconds)
-    run_start = time.monotonic()
+    errors: dict[str, str] = {}  # venue → why it failed (Discord)
+    run_start, started = time.monotonic(), datetime.now()
+    try:
+        return run(args, venues, configured, problems, results, errors, run_start, collector, started)
+    except Exception as exc:  # report a crash too, then fail as before
+        notify_discord(results, errors, collector.messages, time.monotonic() - run_start, started,
+                       note=f"{type(exc).__name__}: {exc}")
+        raise
+
+
+def run(args: argparse.Namespace, venues: list[dict], configured: list[dict], problems: list[str],
+        results: list[tuple[str, int | None, float]], errors: dict[str, str], run_start: float,
+        collector: WarningCollector, started: datetime) -> int:
+    new_events: list[dict] = []
+    scraped: set[str] = set()
     known = {} if args.no_supabase else load_known_details([v["name"] for v in venues if v.get("detail")])
     with ExitStack() as stack:
         fetcher = Fetcher(stack, show_browser=args.show_browser)
@@ -2234,6 +2363,7 @@ def main() -> int:
                 log_detail("kept", "the previous events of this venue")
                 problems.append(venue["name"])
                 results.append((venue["name"], None, seconds))
+                errors[venue["name"]] = str(exc)
                 continue
             seconds = time.monotonic() - start
             log_venue_result(venue, events, info, seconds)
@@ -2254,6 +2384,7 @@ def main() -> int:
     log_summary(results, time.monotonic() - run_start)
     if problems:
         log.warning("No results or failed: %s", ", ".join(problems))
+    notify_discord(results, errors, collector.messages, time.monotonic() - run_start, started)
     return 1 if problems else 0
 
 

@@ -29,10 +29,13 @@ Exit codes: 0 = ok, 1 = error, 2 = refused by a guard / not confirmed, 3 = parti
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import re
 import sys
+import time
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -319,6 +322,109 @@ def sweep_orphans(
 # ============================================================================
 
 
+# ---------------------------------------------------------------------------
+# Discord: one short message per run (DISCORD_WEBHOOK_URL in .env; empty = off).
+# On any problem (error, guard refused, partial, crash) it pings @everyone.
+# ---------------------------------------------------------------------------
+
+# what the run did, filled in by main() for the message
+REPORT: dict[str, Any] = {"cutoff": "", "expired": [], "removed": 0, "images": 0, "kept_back": 0, "mode": "purge"}
+EXIT_MEANING = {1: "error", 2: "refused by a guard / not confirmed", 3: "partial – the rest is retried next run"}
+
+
+class WarningCollector(logging.Handler):
+    """Keeps every warning and error of the run (without colours) for the Discord message."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        text = re.sub(r"\033\[[0-9;]*m", "", record.getMessage()).strip()
+        if text and text not in self.messages:
+            self.messages.append(text)
+
+
+def _lines(items: list[str], limit: int = 1024) -> str:
+    """Joins lines up to Discord's field limit; the rest as "… and N more"."""
+    out: list[str] = []
+    for i, item in enumerate(items):
+        line = item if len(item) <= 200 else item[:199] + "…"
+        if len("\n".join(out + [line])) > limit - 20:
+            out.append(f"… and {len(items) - i} more")
+            break
+        out.append(line)
+    return "\n".join(out) or "–"
+
+
+def notify_discord(code: int, warnings: list[str], seconds: float, started: datetime, crash: str = "") -> None:
+    """Posts the run's summary to Discord. Never makes the run fail."""
+    url = (os.environ.get("DISCORD_WEBHOOK_URL") or "").strip()
+    if not url:
+        return
+    ok = code == 0 and not crash
+    expired = REPORT["expired"]
+    if REPORT["mode"] == "orphans":
+        what = "orphan sweep of the R2 pictures"
+    elif not expired:
+        what = "stopped before deleting anything" if (crash or code) else "nothing to purge"
+    else:
+        what = (f"**{plural(REPORT['removed'], 'event')}** deleted, "
+                f"{plural(REPORT['images'], 'picture')} removed from R2")
+    fields = []
+    if expired:
+        rows = sorted(expired, key=lambda r: (r.get("date") or "", r.get("venue_name") or ""))
+        fields.append({"name": f"Past concerts ({len(expired)})", "value": _lines(
+            [f"{r.get('date') or '?'} · {r.get('venue_name') or '?'} · {r.get('title') or '?'}" for r in rows])})
+    if REPORT["kept_back"]:
+        fields.append({"name": "Kept", "value": f"{plural(REPORT['kept_back'], 'event')} whose pictures could not be deleted – retried next run"})
+    if crash:
+        fields.append({"name": "Crash", "value": crash[:1024]})
+    elif code:
+        fields.append({"name": "Exit code", "value": f"{code} – {EXIT_MEANING.get(code, 'error')}"})
+    if warnings:
+        fields.append({"name": f"Warnings & errors ({len(warnings)})", "value": _lines(warnings)})
+    embed = {
+        "title": "✓ Purge ok" if ok else "✗ Purge crashed" if crash else "✗ Purge with problems",
+        "description": (f"{what}\ncutoff: date before {REPORT['cutoff'] or '?'} · "
+                        f"{seconds:.0f} s · started {started.strftime('%d.%m.%Y %H:%M')}"),
+        "color": 0x2E9E5B if ok else 0xC4321B,
+        "fields": fields,
+    }
+    payload: dict[str, Any] = {"username": "uftakt purge", "embeds": [embed]}
+    if not ok:
+        payload |= {"content": "@everyone", "allowed_mentions": {"parse": ["everyone"]}}
+    request = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST", headers={
+        "Content-Type": "application/json",
+        "User-Agent": "uftakt-purge (discord webhook)",  # Discord refuses Python's default agent
+    })
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            response.read()
+    except Exception as exc:
+        log.warning("Discord: could not send the run summary – %s", exc)
+
+
+def main_with_discord(argv: list[str] | None = None) -> int:
+    """main(), then the Discord message (not for --dry-run or --help)."""
+    argv = sys.argv[1:] if argv is None else argv
+    collector = WarningCollector()
+    log.addHandler(collector)
+    start, started = time.monotonic(), datetime.now()
+    try:
+        code = main(argv)
+    except SystemExit:
+        raise  # --help, argument errors
+    except BaseException as exc:
+        if not isinstance(exc, KeyboardInterrupt):
+            notify_discord(1, collector.messages, time.monotonic() - start, started,
+                           crash=f"{type(exc).__name__}: {exc}")
+        raise
+    if "--dry-run" not in argv:
+        notify_discord(code, collector.messages, time.monotonic() - start, started)
+    return code
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
 
@@ -381,6 +487,7 @@ def main(argv: list[str] | None = None) -> int:
     s3, bucket, public = config if config is not None else (None, "", "")
 
     if args.orphans:
+        REPORT["mode"] = "orphans"
         return sweep_orphans(s3, bucket, public, db, args.table, args.dry_run,
                              args.orphan_min_age_hours, args.force, args.yes)
 
@@ -389,6 +496,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     today = datetime.now(tz).date()
     cutoff = (today - timedelta(days=args.days)).isoformat()
+    REPORT["cutoff"] = cutoff
 
     log.info("Cutoff: events with date < %s (today %s, --days %d, tz %s)",
              cutoff, today.isoformat(), args.days, args.tz)
@@ -398,6 +506,7 @@ def main(argv: list[str] | None = None) -> int:
         "id,title,venue_name,date,image_url,image_variants",
         filters=lambda q: q.lt("date", cutoff),
     )
+    REPORT["expired"] = expired
     if not expired:
         log.info("  %s nothing to purge", paint("·", "bright_black"))
         return 0
@@ -454,10 +563,12 @@ def main(argv: list[str] | None = None) -> int:
     failed_keys: set[str] = set()
     if deletable:
         failed_keys = delete_objects(s3, bucket, deletable)
+        REPORT["images"] = len(deletable) - len(failed_keys)
         log.info("  %s %s deleted from R2", paint("✓", "green"),
                  plural(len(deletable) - len(failed_keys), "image object"))
 
     removed, kept_back = delete_rows(db, args.table, expired, "" if args.rows_only else public, failed_keys)
+    REPORT.update(removed=removed, kept_back=kept_back)
     if kept_back:
         log.warning("⚠ kept %s whose images could not be deleted – retried next run",
                     plural(kept_back, "event"))
@@ -473,4 +584,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main_with_discord())
