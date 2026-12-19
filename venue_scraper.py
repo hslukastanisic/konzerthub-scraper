@@ -233,7 +233,7 @@ BROWSER_HEADERS = {
 
 
 
-VENUE_OPTIONS = ("name", "url", "selectors", "javascript", "detail", "fetch_options", "next_page", "max_pages", "images", "ignore_genres", "post_more", "only", "chronological")
+VENUE_OPTIONS = ("name", "url", "selectors", "javascript", "detail", "fetch_options", "next_page", "max_pages", "images", "ignore_genres", "post_more", "only", "chronological", "guess", "genre_classes")
 SPEC_OPTIONS = ("css", "attr", "regex", "join")  # keys of a selector written as { css = …, regex = …, join = … }
 
 # image_url is the only field a venue can switch off (images = false)
@@ -289,6 +289,10 @@ def load_venues(path: Path) -> list[dict[str, Any]]:
             raise ValueError(f"[{label}] 'images' must be true or false")
         if not isinstance(venue.get("chronological", False), bool):
             raise ValueError(f"[{label}] 'chronological' must be true or false")
+        if not isinstance(venue.get("guess", True), bool):
+            raise ValueError(f"[{label}] 'guess' must be true or false")
+        if not isinstance(venue.get("genre_classes", ""), str):
+            raise ValueError(f"[{label}] 'genre_classes' must be a prefix string, e.g. \"genre-\"")
         if not isinstance(venue.get("only", ""), str):
             raise ValueError(f"[{label}] 'only' must be a regex string, e.g. only = \"KONZERT\"")
         if "selectors" in venue:
@@ -1101,7 +1105,7 @@ class ScrapeInfo:
 
 def extract_from_containers(
     page: Selector, containers: list[Selector], selectors: dict[str, Any], ex: Extractor,
-    fields: tuple[str, ...] = FIELDS,
+    fields: tuple[str, ...] = FIELDS, guess: bool = True,
 ) -> list[dict]:
     records: list[dict[str, str]] = [{} for _ in containers]
     for field in fields:
@@ -1116,9 +1120,10 @@ def extract_from_containers(
                         rec["_dt"] = machine
     event_paths: set[str] = set()
     for container, rec in zip(containers, records):
-        for field in fields:  # <- no guessing for a switched-off field
-            if not rec.get(field):
-                guess_field(container, field, rec)
+        if guess:
+            for field in fields:
+                if not rec.get(field):
+                    guess_field(container, field, rec)
         if not rec.get("date") and len(containers) > 1:
             if not event_paths:
                 paths = [c.generate_full_css_selector.split(" > ") for c in containers]
@@ -1137,7 +1142,12 @@ def extract_listing(page: Selector, venue: dict[str, Any], ex: Extractor, info: 
         containers = ex.find_containers(page, selectors["event"])
         if not containers:
             log.warning("Event selector %r matches nothing (not even adaptively). %s", selectors["event"], why_no_events(page, venue))
-        return extract_from_containers(page, containers, selectors, ex, fields)
+        records = extract_from_containers(page, containers, selectors, ex, fields, guess=venue.get("guess", True))
+        if prefix := venue.get("genre_classes"):
+            for node, rec in zip(containers, records):
+                found = re.findall(rf"(?<![\w-]){re.escape(prefix)}([a-z0-9-]+)", node.attrib.get("class", ""))
+                rec["genre"] = ", ".join(dict.fromkeys(found))
+        return records
     if not selectors and (events := jsonld_events(page)):
         info.method = "schema.org data"
         records = [record_from_jsonld(ev, page) for ev in events]
@@ -1151,7 +1161,7 @@ def extract_listing(page: Selector, venue: dict[str, Any], ex: Extractor, info: 
         info.hint = info.hint or css_hint(containers, page)
     else:
         log.warning("No events detected automatically. %s", why_no_events(page, venue))
-    return extract_from_containers(page, containers, selectors, ex, fields)
+    return extract_from_containers(page, containers, selectors, ex, fields, guess=venue.get("guess", True))
 
 
 def why_no_events(page: Selector, venue: dict[str, Any]) -> str:
