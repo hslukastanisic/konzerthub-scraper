@@ -1597,17 +1597,25 @@ def scrape_venue(venue: dict[str, Any], fetcher: Fetcher, info: ScrapeInfo,
     known = known or {}
     ex = Extractor(venue)
     records: list[dict[str, str]] = []
-    url, seen = venue["url"], set()
+    url, seen, page_num = venue["url"], set(), 1
     while url and url not in seen and len(seen) < venue.get("max_pages", DEFAULT_MAX_PAGES):
         seen.add(url)
         page = fetcher.fetch(url, venue)
         info.pages += 1
-        records += extract_listing(page, venue, ex, info)
+        found = extract_listing(page, venue, ex, info)
+        records += found
         url = ""
-        if venue.get("next_page") and (nxt := page.css(venue["next_page"])):
+        spec = venue.get("next_page")
+        if isinstance(spec, str) and "{page}" in spec:
+            if not found:          # empty page → we're past the end
+                break
+            page_num += 1
+            url = spec.format(page=page_num)
+        elif spec and (nxt := page.css(spec)):
             url = link_url(nxt[0])
         if "post_more" in venue and page is not None:
             records += load_more(venue, page, fetcher, ex, info)
+
 
 
     stored_of: dict[int, dict[str, Any]] = {}   # id(rec) -> its row in Supabase, if known
