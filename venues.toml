@@ -15,6 +15,8 @@ genre = { css = "div.text h2 + p", regex = '\s[–-]\s(.+)$' }
 [[venue]]
 name = "schuur"
 url = "https://www.schuur.ch/programm"
+[venue.selectors]
+title = ".viz-event-name"
 
 
 [[venue]]
@@ -109,10 +111,42 @@ name = "volkshaus"
 url = "https://www.volkshaus.ch/veranstaltungen"
 javascript = true
 only = '^KONZERT$'
-chronological = true  # program runs into the next years; the year is only in the month headings
+chronological = true
 [venue.selectors]
 event = ".event-item"
 title = { css = 'span[class*="4.25rem"]', regex = '^(?!(?:MO|DI|MI|DO|FR|SA|SO)$)(.+)$' }
 genre = { css = "div.flex.flex-col > span", regex = '^(.+?)\s+\d{1,2}[:.]\d{2}\s*Uhr' }
 time  = { css = "div.flex.flex-col > span", regex = '(\d{1,2}[:.]\d{2})\s*Uhr' }
 status = ".text-red"
+
+[[venue]]
+name = "exil"
+url = "https://exil.club/"
+javascript = true
+guess = false
+genre_classes = "genre-"
+[venue.selectors]
+event = "a.events-list-item.list-event"
+title = ".title"
+date = { css = "div.date", regex = '(\d{2}\.\d{2}\.\d{2})' }
+event_link = "::attr(href)"
+status = ".title .float"
+[venue.detail]
+description = ".block-text"
+image_url = "img[src*='/media/pages/events/']"
+time = [
+  { css = "body", regex = 'Start:\s*(\d{1,2}[:.]\d{2})' },
+  { css = "body", regex = 'Einlass:\s*(\d{1,2}[:.]\d{2})' },
+]
+
+[[venue]]
+name = "plaza"
+url = "https://www.plaza-zurich.ch/"
+next_page = "https://www.plaza-zurich.ch/?page={page}"
+max_pages = 20
+chronological = true
+[venue.selectors]
+event = ".nu-event"
+title = "h2"
+date = ".nu-e-date"
+img = "img"
