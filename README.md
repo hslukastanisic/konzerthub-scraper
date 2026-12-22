@@ -2,7 +2,7 @@
 
 Dieses Repository gehört zu **[uftakt](https://uftakt.ch)**, der Poster-Wand für Konzerte in Schweizer Lokalen. Hier liegen die Python-Scripts, die die Konzerte von den Websites der Lokale sammeln und die Datenbank sauber halten.
 
-Das Frontend (die Website und die Dokumentation des ganzen Projekts) liegt im Repository **[konzerthub](https://github.com/Jann-Martig/konzerthub)**.
+Das Frontend (die Website und die Dokumentation des ganzen Projekts) liegt im Repository **[stuw1_hs26_uftakt-frontend](https://github.com/Jann-Martig/stuw1_hs26_uftakt-frontend)**.
 
 | In diesem Repository | Im Frontend-Repository |
 |---|---|
