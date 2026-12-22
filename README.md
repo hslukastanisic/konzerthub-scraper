@@ -167,10 +167,11 @@ The scraper checks the file at start. A misspelled option gives a warning with t
 | `url`           | Page with the event list                                                                                                                                     |
 | `selectors`     | CSS selectors per field (see below)                                                                                                                          |
 | `javascript`    | `true` loads the page in a browser instead of a plain request                                                                                                |
-| `detail`        | Selectors for each event's own page (via `event_link`), or `true` to only read its metadata                                                                  |
+| `detail`        | Selectors for each event's own page (via `event_link`), or `true` to only read its metadata. If the details come from another address (e.g. the JSON of a pop-up with HTML in it), give it as the selector `detail_link` |
 | `fetch_options` | Extra options for Scrapling, e.g. `wait_selector` or `proxy` (see [Using a proxy](#using-a-proxy))                                                           |
 | `next_page`     | Selector for the "next page" link, if the list has several pages                                                                                             |
 | `max_pages`     | Maximum number of list pages (default: 5)                                                                                                                    |
+| `scroll`        | For pages that load more events while you scroll (needs `javascript = true`): scroll down up to this many times, e.g. `scroll = 5`                          |
 | `images`        | default is `true`, set `false` for venues without event artwork. Then image_url is never filled, and nothing is downloaded or uploaded to R2 for that venue. |
 
 ### Writing selectors
@@ -182,6 +183,7 @@ The scraper checks the file at start. A misspelled option gives a warning with t
 | `::text` | `"a.title::text"` | Always the text, even for `image_url`/`event_link` |
 | With regex | `{ css = ".meta", regex = 'Genre:\s*(.+)' }` | Only the part in brackets `( )` |
 | List | `["h3", "h2"]` | Alternatives: the first one that matches is used |
+| With format | `{ css = "::attr(data-alias)", format = "/programm?event={}" }` | The value is put in place of `{}` – e.g. to build a link from an id |
 
 Tips:
 

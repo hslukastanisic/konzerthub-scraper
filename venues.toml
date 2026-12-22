@@ -142,11 +142,295 @@ time = [
 [[venue]]
 name = "plaza"
 url = "https://www.plaza-zurich.ch/"
-next_page = "https://www.plaza-zurich.ch/?page={page}"
+# the link, not "?page={page}": a page without concerts would end the list there
+next_page = "a.pagination__next"
 max_pages = 20
-chronological = true
+# only the concerts (nu-e-concert), not the club nights; comedy ("Comedy", "comedy", "Stand-up"), burlesque and films are in that category too
 [venue.selectors]
-event = ".nu-event"
+event = "li.nu-event.nu-e-concert:not(:contains('omedy')):not(:contains('Stand-up')):not(:contains('Burlesque')):not(:contains('A FILM BY'))"
+title = ["::attr(data-nu-etitle)", "h2"]
+date = "::attr(data-nu-edate)"  # "2026-12-21 19:00:00": the hall opens, the show starts later
+time = ".nu-e-shortdescription"  # "Saal: 19h / Show: 19.30h" → the show
+image_url = ".nu-e-flyer img::attr(data-imgsrc)"
+event_link = "a.nu-e-link-ticket"  # no page of its own per event
+description = ".nu-e-description"
+
+
+[[venue]]
+name = "legroove"
+url = "https://legroove.ch/agenda/"
+[venue.selectors]
+event = "article.col"
 title = "h2"
-date = ".nu-e-date"
-img = "img"
+date = ".small"
+event_link = "a::attr(href)"
+[venue.detail]
+# some event pages have no separate time field, only "16.01.2027 @ 8:00 pm" at the top
+time = [".tribe-events-start-time", ".tribe-event-date-start"]
+description = ".tribe-events-single-event-description p"
+
+[[venue]]
+name = "kaserne"
+url = "https://kaserne-basel.ch/de"
+# only the concerts (the program also lists dance, theatre and talks: details.dance-type, .discourse-type)
+[venue.selectors]
+event = "details.concert-type"
+title = "add-to-calendar-button::attr(name)"
+date = "add-to-calendar-button::attr(startdate)"
+time = ".times time"
+event_link = "a.image-link"
+# the site puts its internal backend in front of the real address ("http://kaserne-backend-prod:1337https://…s3…")
+image_url = { css = "img::attr(src)", regex = '.*(https://.+)' }
+[venue.detail]
+description = ".rich-text-container p"
+
+[[venue]]
+name = "docks"
+url = "https://www.docks.ch/programme/"
+[venue.selectors]
+event = "div.mix.concerts"
+[venue.detail]
+time = [
+  { css = "body", regex = '(\d{1,2}[:.]\d{2})\s*D[ée]but' },
+  { css = "body", regex = '(\d{1,2}[:.]\d{2})\s*Portes' },
+]
+# the first style is the band's country (NL, UK …)
+genre = ".event-info-style ~ .event-info-style"
+description = ".the-content p"
+
+[[venue]]
+name = "alhambra"
+# the program on alhambra-geneve.ch is an iframe of this OpenAgenda page
+url = "https://alhambra.oa.events/"
+[venue.selectors]
+event = "div.event-item"
+event_link = "a.primary-link"
+
+[[venue]]
+name = "dampfzentrale"
+url = "https://www.dampfzentrale.ch/?filter=musik"
+[venue.selectors]
+event = ".event-entry"
+title = "h2"
+date = ".event-meta .col-xs-4"
+time = ".event-meta time"
+genre = ".tag"
+event_link = "a.overlay-link"
+image_url = "img"
+[venue.detail]
+# the lead text and one block per artist (name and text); the plain text blocks only hold dates and links
+description = ".element.lead .text-m, .kombi-element .element-header h2, .kombi-element-element p"
+
+[[venue]]
+name = "dachstock"
+url = "https://www.dachstock.ch/events"
+# the page shows 20 events and loads the next 20 while you scroll
+javascript = true
+scroll = 5
+guess = false  # the club nights without a picture have nothing but date and title, nothing to guess from
+[venue.selectors]
+event = ".event-teaser"
+title = ".event-title"
+date = ".event-date"  # "FR, 25.12.2026 - 23:00"
+time = ".event-date"
+# the club nights without a picture have no page of their own: they link to the program
+event_link = ["a.event-teaser-bottom", { css = "::attr(class)", format = "https://www.dachstock.ch/events" }]
+image_url = ".event-teaser-image img"
+# the event type (Konzert, Party, Soliparty) and the styles; "For Fans of" (.tag-small) is left out
+genre = { css = ".event-teaser-tags .tag", join = ", " }
+[venue.detail]
+description = ".event-detail-text p"
+[venue.fetch_options]
+wait_selector = ".event-teaser"
+
+[[venue]]
+name = "walcheturm"
+url = "https://www.walcheturm.ch/agenda/"
+[venue.selectors]
+event = "a.ajax"
+title = "h1"
+date = ".content p"
+event_link = "::attr(href)"
+[venue.detail]
+description = [".content p", "article p", "main p"]
+
+[[venue]]
+name = "kofmehl"
+url = "https://kofmehl.net/"
+# Halle and Raumbar; "Andere" (events-other-js) are darts, karaoke and the like, and the darts WM runs in the Halle
+[venue.selectors]
+event = "li.events__element:not(.events-other-js):not(:contains('Darts'))"
+title = ".events__title"
+event_link = "a"
+[venue.detail]
+date = { css = "time.event__date", regex = '(\d{1,2}\.\d{1,2}\.\d{4})' }
+time = [
+  { css = "body", regex = 'Beginn\s*(\d{1,2}[:.]\d{2})' },
+  { css = "body", regex = 'Türöffnung\s*(\d{1,2}[:.]\d{2})' },
+]
+description = ".event__wysiwyg-text p"
+
+[[venue]]
+name = "ebullition"
+# French page: the times there are "20h00", the English one says "8.00 pm"
+url = "https://www.ebull.ch/fr"
+javascript = true
+images = false  # no event pictures on the site, only logos
+only = '\bconcert\b'
+[venue.selectors]
+event = "a[href*='/event?id=']"
+title = { css = "p.artiste", join = " " }
+time = ".textToTranslate p:nth-child(2)"
+genre = ".textToTranslate p:first-child"
+event_link = "::attr(href)"
+[venue.detail]
+# the list says "ven. 15.01 / 20:00" (no year), the event page "ven. 15.01.27"
+date = { css = "body", regex = '\b(\d{2}\.\d{2}\.\d{2})\b' }
+[venue.fetch_options]
+wait_selector = "a[href*='/event?id=']"
+
+[[venue]]
+name = "gaskessel"
+url = "https://gaskessel.ch/programm/"
+# no categories on the site: the recurring parties, quiz and theatre nights are left out by name
+[venue.selectors]
+event = """article.eventpreview:not(:contains('Zero Zero')):not(:contains('Back to the Roots')):not(:contains('Club Quiz'))\
+:not(:contains('Theatersport')):not(:contains('Fire Jam')):not(:contains('Nokterra'))\
+:not(:has(.eventgenre:contains('Theater')))"""
+title = "h2.eventname"
+date = ".eventdatum"
+time = { css = ".infobox", regex = 'Doors\s*(\d{1,2}[:.]\d{2})' }
+genre = ".eventgenre"
+description = ".textblock p"
+event_link = "a.previewlink::attr(data-url)"
+
+[[venue]]
+name = "jazzkantine"
+url = "https://www.jazzkantine.com/veranstaltungen"
+[venue.selectors]
+event = "article.eventlist-event"
+title = ".eventlist-title-link"
+date = "time.event-date"
+time = "time.event-time-localized-start"
+event_link = "a.eventlist-title-link"
+description = ".eventlist-description p"
+
+[[venue]]
+name = "bierhubeli"
+url = "https://bierhuebeli.ch/konzerte/"
+# "Konzerte" also lists comedy, readings, quizzes and shows in the Kursaal ("Externer Anlass"):
+# left out by their style tags, the .stiltags24 right after each event link
+[venue.selectors]
+event = """a.datumlink:not([href*='kursaal'])\
+:not(:has(+ .stiltags24 .stiltag24:contains('Comedy')))\
+:not(:has(+ .stiltags24 .stiltag24:contains('Externer Anlass')))\
+:not(:has(+ .stiltags24 .stiltag24:contains('Quiz')))\
+:not(:has(+ .stiltags24 .stiltag24:contains('Literatur')))\
+:not(:has(+ .stiltags24 .stiltag24:contains('Journalismus')))\
+:not(:has(+ .stiltags24 .stiltag24:contains('Bühnenshow')))\
+:not(:has(+ .stiltags24 .stiltag24:contains('Stand-up')))\
+:not(:has(+ .stiltags24 .stiltag24:contains('Spoken')))\
+:not(:has(+ .stiltags24 .stiltag24:contains('Psychologie')))\
+:not(:has(+ .stiltags24 .stiltag24:contains('Podcast')))\
+:not(:has(+ .stiltags24 .stiltag24:contains('Dating')))\
+:not(:has(+ .stiltags24 .stiltag24:contains('Live-Kuppelshow')))\
+:not(:has(+ .stiltags24 .stiltag24:contains('Entscheidungsmodelle')))"""
+title = ".eventtitel"
+date = ".ed-mobile"
+event_link = "::attr(href)"
+[venue.detail]
+genre = ".stiltag25"
+time = [
+  { css = ".eventheadline2", regex = 'Beginn:\W*(\d{1,2}[:.]\d{2})' },
+  { css = ".eventheadline2", regex = 'Türöffnung:\W*(\d{1,2}[:.]\d{2})' },
+]
+
+[[venue]]
+name = "zentralwascherei"
+url = "https://zentralwaescherei.space/de"  # without /de the browser is sent to /en
+javascript = true
+# class names carry a build hash (bliOXq_event_title), so match on the stable end
+# most events carry no category tag, so there is no concert filter; the break notices are left out
+[venue.selectors]
+event = "div[class*='_event ']:not(:contains('BREAK')):not(:contains('Winterpause')):not(:contains('BETRIEBSFERIEN'))"
+title = "[class*='_event_title']"
+date = "[class*='_event_date']"
+time = "[class*='_event_starttime']"
+genre = "[class*='_event_detail_bottom'] button"
+event_link = "a[href*='/event/']"
+image_url = "img"
+[venue.detail]
+# on the program it only opens with "Mehr Info"; the event page has it in the HTML
+description = "[class*='_event_description'] p"
+[venue.fetch_options]
+wait_selector = "a[href*='/event/']"
+
+[[venue]]
+name = "salzhaus"
+url = "https://www.salzhaus.ch/de/programm"
+[venue.selectors]
+event = "div.sh-event-list-item:has(.category:contains('Live'))"
+title = ".title"
+date = ".date"
+genre = ".category"
+event_link = "a.sh-event-link"
+[venue.detail]
+# the short text ("Für Fans von …") and the text about the artists, whose rest is hidden behind "+ Mehr lesen"
+description = "[id^='shReadMore'] p"
+time = [
+  { css = "body", regex = 'Beginn\s*(\d{1,2}[:.]\d{2})' },
+  { css = "body", regex = 'Türöffnung\s*(\d{1,2}[:.]\d{2})' },
+]
+
+[[venue]]
+name = "halle622"
+url = "https://www.halle622.ch/622/de/events.html"
+[venue.selectors]
+event = "div.masonry-item:has(p:contains('Halle 622'))"
+title = "h3"
+date = ".event-text p"
+event_link = "a"
+# the pictures are small copies ("/.imaging/mte/maag-theme/imgList/dam/…/jcr:content/…"); the original is "/dam/…"
+image_url = { css = "img::attr(src)", regex = '/\.imaging/mte/maag-theme/[^/]+(/dam/.+?)/jcr:content/', format = "{}" }
+[venue.detail]
+time = { css = "body", regex = 'Wann\?\s*\w+,\s*\d{2}\.\d{2}\.\d{4}\s*(\d{1,2}[:.]\d{2})' }
+# the whole text, without the house rules every event repeats (forbidden items, how to get there)
+description = "#event_description > :not(hr):not(:contains('Verbotene Gegenstände')):not(:contains('öffentlichen Verkehrsmitteln'))"
+
+[[venue]]
+name = "gaswerk"
+url = "https://www.gaswerk.ch/"
+# the style line also names each band's country
+ignore_genres = ["CH", "DE", "AT", "FR", "IT", "UK", "GB", "US", "CA", "NL", "BE", "SE", "NO", "FI", "DK", "PL", "ES", "IE", "AU", "JP"]
+[venue.selectors]
+event = "div.schedule__item"
+title = { css = ".schedule__item__label__title__act", join = ", " }
+# the text below the label often has the date with the year ("22.1.2027"), the label only "Fr 22.01"
+date = [
+  { css = ".schedule__item__content", regex = '(\d{1,2}\.\d{1,2}\.\d{4})' },
+  ".schedule__item__label__date",
+]
+time = { css = ".schedule__item__content", regex = 'Türöffnung:\s*(\d{1,2}[:.]\d{2})' }
+genre = { css = ".schedule__item__label__title__meta", join = ", " }
+description = ".schedule__item__content__scroll p"
+# no page per event (the anchors only open the text on the homepage): every event links to the homepage
+event_link = { css = "::attr(class)", format = "https://www.gaswerk.ch/" }
+
+[[venue]]
+name = "sudpol"
+url = "https://www.sudpol.ch/programm"
+# only concerts; each event opens as a pop-up on the program page (?event=alias), that is the link;
+# the pop-up's content (picture, time, text) comes as JSON from /api/event/<id>
+[venue.selectors]
+event = ".event-list__item:has(.event-list__category:contains('Konzert'))"
+title = ".event-list__title"
+date = "::attr(data-date)"  # Unix timestamp; for upcoming events only the day (00:00)
+event_link = { css = "::attr(data-event-alias)", format = "/programm?event={}" }
+detail_link = ".event-list__details-wrapper::attr(data-endpoint)"
+[venue.detail]
+time = ".event-item__time"
+image_url = ".event-item__header img"
+# the text and the artist sections ("Über OvO"), not the awareness section every event repeats
+description = """.event-item__body > [data-type='content-text'] p,\
+ .content-accordion:not(:has(.handorgel__header__button:contains('Awareness'))) .handorgel__header,\
+ .content-accordion:not(:has(.handorgel__header__button:contains('Awareness'))) .editor p"""

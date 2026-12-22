@@ -186,6 +186,9 @@ JOINED_FIELDS = {"description": "\n\n", "genre": ", "}  # join all matches inste
 
 # genre is a JSON array (a list in Python); these values are not genres and are dropped
 IGNORED_GENRES = {"concert", "konzert", "konzert/show", "party", "hinweis", "festival", "konzert & tanznacht", "show"}
+# "Konzert" says nothing next to music styles, but next to only these it is the point: "Konzert, Theater"
+CONCERT_WORDS = {"konzert", "concert"}
+STAGE_GENRES = {"theater", "theatre", "tanz", "dance", "performance", "lesung", "film", "kino"}
 RE_GENRE_LIST = re.compile(r"\s*[|,;·•]\s*")  # "Post-Hardcore | Indie | Punk"
 RE_GENRE_SLASH = re.compile(r"\s*/\s*")       # "Indie-Rock/Punk/Hyperpop"
 
@@ -233,8 +236,8 @@ BROWSER_HEADERS = {
 
 
 
-VENUE_OPTIONS = ("name", "url", "selectors", "javascript", "detail", "fetch_options", "next_page", "max_pages", "images", "ignore_genres", "post_more", "only", "chronological", "guess", "genre_classes")
-SPEC_OPTIONS = ("css", "attr", "regex", "join")  # keys of a selector written as { css = …, regex = …, join = … }
+VENUE_OPTIONS = ("name", "url", "selectors", "javascript", "detail", "fetch_options", "next_page", "max_pages", "images", "ignore_genres", "post_more", "only", "chronological", "guess", "genre_classes", "scroll")
+SPEC_OPTIONS = ("css", "attr", "regex", "join", "format")  # keys of a selector written as { css = …, regex = …, join = … }
 
 # image_url is the only field a venue can switch off (images = false)
 NO_IMAGE_FIELDS = tuple(f for f in FIELDS if f != "image_url")
@@ -293,10 +296,15 @@ def load_venues(path: Path) -> list[dict[str, Any]]:
             raise ValueError(f"[{label}] 'guess' must be true or false")
         if not isinstance(venue.get("genre_classes", ""), str):
             raise ValueError(f"[{label}] 'genre_classes' must be a prefix string, e.g. \"genre-\"")
+        scroll = venue.get("scroll", 0)
+        if not isinstance(scroll, int) or isinstance(scroll, bool) or scroll < 0:
+            raise ValueError(f"[{label}] 'scroll' must be a number of scroll rounds, e.g. scroll = 5")
+        if scroll and not venue.get("javascript"):
+            log.warning("[%s] 'scroll' only works with javascript = true", label)
         if not isinstance(venue.get("only", ""), str):
             raise ValueError(f"[{label}] 'only' must be a regex string, e.g. only = \"KONZERT\"")
         if "selectors" in venue:
-            _check_fields(label, "selectors", venue["selectors"], ("event", *FIELDS))
+            _check_fields(label, "selectors", venue["selectors"], ("event", *FIELDS, "detail_link"))
         if isinstance(venue.get("detail"), dict):
             _check_fields(label, "detail", venue["detail"], FIELDS)
         if venue.get("images") is False:
@@ -345,9 +353,21 @@ WORD_MONTHS = {"set", "ago", "mag"}  # "DJ Set 2", "Mag 3" …
 
 RE_ISO_DATE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})")
 RE_ISO_TIME = re.compile(r"\d{4}-\d{1,2}-\d{1,2}[T ](\d{2}):(\d{2})")
+WEEKDAYS = (
+    "montag", "dienstag", "mittwoch", "donnerstag", "freitag", "samstag", "sonntag",
+    "mo", "di", "mi", "do", "fr", "sa", "so",
+    "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche",
+    "lun", "mar", "mer", "jeu", "ven", "sam", "dim",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "mon", "tue", "tues", "wed", "thu", "thur", "thurs", "fri", "sat", "sun",
+    "lunedì", "martedì", "mercoledì", "giovedì", "venerdì", "sabato", "domenica", "gio", "sab", "dom",
+)
+_WEEKDAY_ALT = "|".join(sorted(map(re.escape, WEEKDAYS), key=len, reverse=True))
 RE_NUM_DATE = re.compile(
     r"(?<![\d.])(\d{1,2})\.\s?(\d{1,2})\.(?:\s?(\d{4})|(\d{2}))?(?![\d:])"  # 31.10. / 31.10.2026 / 31.10.26
     r"|(?<![\d/])(\d{1,2})/(\d{1,2})/(\d{4}|\d{2})(?!\d)"  # 31/10/2026
+    # "Fr 22.01" / "ven. 15.01 / 20:00": without the final dot only after a weekday, otherwise it could be a price or a time
+    rf"|(?<!\w)(?i:{_WEEKDAY_ALT})\b\.?,?\s*(\d{{1,2}})\.(\d{{1,2}})(?![\d.:])"
 )
 RE_DMY_NAME = re.compile(
     rf"(?<!\d)(\d{{1,2}})(?:\.|er|st|nd|rd|th)?\s*(?:de\s+)?({_MONTH_ALT})\b\.?(?:,?\s*(\d{{4}}))?", re.I
@@ -362,6 +382,7 @@ _NOT_IN_NUMBER = r"(?<![\d.])(?<!\d:)"
 TIME_PATTERNS = (
     re.compile(_NOT_IN_NUMBER + r"(\d{1,2}):(\d{2})(?:\s*([ap])\.?m\b\.?)?", re.I),  # 20:00, 8:00 pm
     re.compile(_NOT_IN_NUMBER + r"(\d{1,2})\.(\d{2})\s*uhr\b", re.I),  # 20.30 Uhr
+    re.compile(_NOT_IN_NUMBER + r"(\d{1,2})\.(\d{2})\s*h\b", re.I),  # 20.30h
     re.compile(_NOT_IN_NUMBER + r"(\d{1,2})h(\d{2})\b", re.I),  # 20h30
     re.compile(_NOT_IN_NUMBER + r"(1[2-9]|2[0-3])h\b", re.I),  # 20h
     re.compile(_NOT_IN_NUMBER + r"(\d{1,2})\s*uhr\b", re.I),  # 20 Uhr
@@ -391,10 +412,22 @@ def _make_date(day: int, month: int, year: int | None, context: str) -> str | No
         return None
 
 
+RE_UNIX_TIME = re.compile(r"\s*(1[5-9]\d{8}|2\d{9})(\d{3})?\s*")  # seconds (or milliseconds) since 1970, 2017–2033
+
+
+def from_unix_time(text: str) -> str:
+    """A Unix timestamp → "2026-12-03T20:00" in the venue's time zone; any other text stays as it is."""
+    if not (m := RE_UNIX_TIME.fullmatch(text or "")):
+        return text
+    from zoneinfo import ZoneInfo
+    return datetime.fromtimestamp(int(m.group(1)), ZoneInfo(EVENT_TIMEZONE)).strftime("%Y-%m-%dT%H:%M")
+
+
 def parse_date(text: str | None) -> str | None:
     """Finds the first date in the text (ISO, 31.10.2026, 31. Okt, Oct 31, 1er novembre …) → YYYY-MM-DD."""
     if not text:
         return None
+    text = from_unix_time(text)
     candidates = []  # (position, day, month, year, doubtful)
     for m in RE_ISO_DATE.finditer(text):
         candidates.append((m.start(), int(m.group(3)), int(m.group(2)), int(m.group(1)), False))
@@ -402,8 +435,10 @@ def parse_date(text: str | None) -> str | None:
         if m.group(1):
             year = m.group(3) or m.group(4)
             candidates.append((m.start(), int(m.group(1)), int(m.group(2)), int(year) if year else None, False))
-        else:
+        elif m.group(5):
             candidates.append((m.start(), int(m.group(5)), int(m.group(6)), int(m.group(7)), False))
+        else:
+            candidates.append((m.start(8), int(m.group(8)), int(m.group(9)), None, False))
     for m in RE_DMY_NAME.finditer(text):
         month = _MONTH_LOOKUP[m.group(2).lower()]
         candidates.append((m.start(), int(m.group(1)), month, int(m.group(3)) if m.group(3) else None, False))
@@ -475,6 +510,10 @@ RE_TAGS = re.compile(r"<[^>]+>")
 
 def clean(text: Any) -> str:
     return re.sub(r"\s+", " ", str(text or "").replace("\xa0", " ")).strip()
+
+
+# A teaser that ends in "… + Mehr lesen" and goes on with the hidden rest of the text (Salzhaus)
+RE_READ_MORE = re.compile(r"\s*(?:…|\.\.\.)\s*\+?\s*(?:mehr lesen|weiterlesen|read more|lire la suite)\b\s*", re.I)
 
 
 def node_text(node: Selector) -> str:
@@ -692,15 +731,20 @@ def parse_spec(spec: Any) -> list[dict[str, Any]]:
         css, attr, text = item.get("css", "").strip(), item.get("attr"), False
         if m := RE_PSEUDO.search(css):
             css, attr, text = css[: m.start()].strip(), m.group(1), m.group(1) is None
-        alternatives.append({"css": css, "attr": attr, "text": text,
-                        "regex": item.get("regex"), "join": item.get("join")})
+        alternatives.append({"css": css, "attr": attr, "text": text, "regex": item.get("regex"),
+                             "join": item.get("join"), "format": item.get("format")})
     return alternatives
+
+
+# detail_link: the address of the detail page when it is not the event_link (a pop-up's API, e.g. Südpol)
+LINK_FIELDS = ("image_url", "event_link", "detail_link")
 
 
 def read_node(node: Selector, field: str, alt: dict[str, Any]) -> str:
     if alt["attr"]:
         value = clean(node.attrib.get(alt["attr"], ""))
-        return node.urljoin(value) if value and field in ("image_url", "event_link") else value
+        # with format the URL is only complete after formatting, so it is joined there
+        return node.urljoin(value) if value and field in LINK_FIELDS and not alt.get("format") else value
     if not alt["text"]:
         if field == "image_url":
             return image_url(node)
@@ -731,6 +775,10 @@ def values_from_nodes(nodes: list[Selector], field: str, alt: dict[str, Any]) ->
     values = []
     for node in nodes:
         value = apply_regex(read_node(node, field, alt), alt["regex"])
+        if value and alt.get("format"):  # format = "?event={}" → the link to the event page
+            value = alt["format"].replace("{}", value)
+            if field in LINK_FIELDS:
+                value = node.urljoin(value)
         if value and value not in values:
             values.append(value)
     if not values:
@@ -820,7 +868,8 @@ class Extractor:
         if hits := list(page.css(css)):
             self._remember(hits[0], ident)
             return hits
-        if not self.relocate or not page.retrieve(ident):
+        # matched on an earlier page of this run → this page simply has none (past the last page, or no concerts there)
+        if not self.relocate or ident in self.matched or not page.retrieve(ident):
             return []
         if (first := self._relocate(page, css, ident)) is None:
             return []
@@ -1108,7 +1157,7 @@ def extract_from_containers(
     fields: tuple[str, ...] = FIELDS, guess: bool = True,
 ) -> list[dict]:
     records: list[dict[str, str]] = [{} for _ in containers]
-    for field in fields:
+    for field in (*fields, "detail_link"):
         if field not in selectors:
             continue
         for i, alt in enumerate(parse_spec(selectors[field])):
@@ -1140,7 +1189,8 @@ def extract_listing(page: Selector, venue: dict[str, Any], ex: Extractor, info: 
     if "event" in selectors:
         info.method = "selectors"
         containers = ex.find_containers(page, selectors["event"])
-        if not containers:
+        # no warning for a later page without events once the selector has matched (past the end, or only other events there)
+        if not containers and f"{ex.key}::event" not in ex.matched:
             log.warning("Event selector %r matches nothing (not even adaptively). %s", selectors["event"], why_no_events(page, venue))
         records = extract_from_containers(page, containers, selectors, ex, fields, guess=venue.get("guess", True))
         if prefix := venue.get("genre_classes"):
@@ -1192,8 +1242,37 @@ def fill_from_page_meta(rec: dict[str, str], page: Selector, images: bool = True
         rec["description"] = meta("og:description") or meta("description")
 
 
+def _json_strings(data: Any) -> Iterator[str]:
+    if isinstance(data, str):
+        yield data
+    elif isinstance(data, dict):
+        for value in data.values():
+            yield from _json_strings(value)
+    elif isinstance(data, list):
+        for value in data:
+            yield from _json_strings(value)
+
+
+def html_in_json(page: Selector, venue: dict[str, Any]) -> Selector:
+    """A detail "page" that is JSON with HTML in it ({"content": "<div …>"}, a pop-up's API) → that HTML."""
+    body = getattr(page, "body", b"") or b""
+    if isinstance(body, str):
+        body = body.encode()
+    if body.lstrip()[:1] not in (b"{", b"["):
+        return page
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return page
+    parts = [s for s in _json_strings(data) if RE_TAGS.search(s)]
+    if not parts:
+        return page
+    return Selector("\n".join(parts), url=page.url, adaptive=True,
+                    storage_args={"storage_file": str(STORAGE_FILE), "url": venue["url"]})
+
+
 def enrich_from_detail(rec: dict[str, str], venue: dict[str, Any], fetcher: "Fetcher", ex: Extractor) -> None:
-    page = fetcher.fetch(rec["event_link"], venue)
+    page = html_in_json(fetcher.fetch(rec.get("detail_link") or rec["event_link"], venue), venue)
     images = wants_images(venue)
     spec = venue["detail"]
     if isinstance(spec, dict):
@@ -1227,8 +1306,11 @@ def parse_genres(value: str, ignored: Iterable[str] = ()) -> list[str] | None:
     skip = IGNORED_GENRES | {canonical_genre(g) for g in ignored}
     genres: list[str] = []
     seen: set[str] = set()
+    concert = ""  # the venue's word for a concert, kept if the other genres are only theatre, dance …
     for token in RE_GENRE_LIST.split(value):
         token = " ".join(token.split())
+        if not concert and canonical_genre(token) in CONCERT_WORDS - {canonical_genre(g) for g in ignored}:
+            concert = token
         if not token or canonical_genre(token) in skip:
             continue  # "Konzert/Show" is skipped before the slash split
         for part in RE_GENRE_SLASH.split(token):
@@ -1236,19 +1318,22 @@ def parse_genres(value: str, ignored: Iterable[str] = ()) -> list[str] | None:
             if key and key not in skip and key not in seen:
                 seen.add(key)
                 genres.append(part.strip())
+    if concert and genres and all(canonical_genre(g) in STAGE_GENRES for g in genres):
+        genres.insert(0, concert)
     return genres or None
 
 
 def finalize(rec: dict[str, str], venue_name: str, ignore_genres: Iterable[str] = ()) -> dict[str, Any]:
     title = rec.get("title", "")
     date_raw, machine, time_raw = rec.get("date", ""), rec.get("_dt", ""), rec.get("time", "")
+    date_raw, machine = from_unix_time(date_raw), from_unix_time(machine)
     hit = find_time(time_raw)
     # From an ISO date like "2026-11-11T00:00:00" only take a real time: time_from_iso skips the 00:00 placeholder
     time_from_date = time_from_iso(date_raw) if RE_ISO_TIME.search(date_raw) else (find_time(date_raw) or (None,))[0]
     return {
         "venue_name": venue_name,
         "title": clean_title(strip_status(title)) or None,
-        "description": rec.get("description") or None,
+        "description": RE_READ_MORE.sub(" ", rec.get("description") or "").strip() or None,
         "image_url": unwrap_image_service(rec.get("image_url", "")) or None,
         "event_link": rec.get("event_link") or None,
         "date": parse_date(machine) or parse_date(date_raw),
@@ -1261,6 +1346,35 @@ def finalize(rec: dict[str, str], venue_name: str, ignore_genres: Iterable[str] 
 # ============================================================================
 # Fetching
 # ============================================================================
+
+
+# Scrolls the window and every scrollable box to the bottom; returns how many elements the page has
+SCROLL_JS = """() => {
+    for (const el of [document.scrollingElement, ...document.querySelectorAll('*')]) {
+        if (el && el.scrollHeight > el.clientHeight + 50
+            && (el === document.scrollingElement || /auto|scroll/.test(getComputedStyle(el).overflowY))) {
+            el.scrollTop = el.scrollHeight;
+        }
+    }
+    return document.getElementsByTagName('*').length;
+}"""
+SCROLL_PAUSE_MS = 1500  # time for the next events to load
+
+
+def scroll_to_end(rounds: int) -> Any:
+    """page_action for pages that load more events while scrolling (scroll = n): scrolls up to n times,
+    and stops early once a scroll brings nothing new."""
+    def action(page: Any) -> Any:
+        before = -1
+        for _ in range(rounds):
+            page.evaluate(SCROLL_JS)
+            page.wait_for_timeout(SCROLL_PAUSE_MS)
+            size = page.evaluate("() => document.getElementsByTagName('*').length")
+            if size == before:
+                break
+            before = size
+        return page
+    return action
 
 
 class Fetcher:
@@ -1281,6 +1395,8 @@ class Fetcher:
             "storage_args": {"storage_file": str(STORAGE_FILE), "url": venue["url"]},
         }
         options = venue.get("fetch_options") or {}
+        if venue.get("scroll") and url == venue["url"]:  # only the list, not the detail pages
+            options = {**options, "page_action": scroll_to_end(venue["scroll"])}
         try:
             if venue.get("javascript"):
                 if self._browser is None:
@@ -1623,7 +1739,9 @@ def scrape_venue(venue: dict[str, Any], fetcher: Fetcher, info: ScrapeInfo,
     now = datetime.now(timezone.utc).isoformat()
     if venue.get("detail"):
         for rec in records:
-            if not (link := rec.get("event_link")):
+            # a link back to the program (an event without a page of its own) is no detail page
+            page_url = rec.get("detail_link") or rec.get("event_link") or ""
+            if not (link := rec.get("event_link")) or page_url.rstrip("/") == venue["url"].rstrip("/"):
                 continue
             stored = known.get((venue["name"], link))
             if stored:
